@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - 'shaders/**'
+      - 'docs/shader-gallery.md'
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -79,7 +80,7 @@ jobs:
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <title>hyprsaver shader gallery</title>
             <p>Animated shader previews for <a href="https://github.com/maravexa/hyprsaver">hyprsaver</a>.</p>
-            <p>The full gallery is embedded in the project README.</p>
+            <p>Browse the <a href="https://github.com/maravexa/hyprsaver/blob/main/docs/shader-gallery.md">full shader gallery</a>.</p>
           </html>
           EOF
 
@@ -89,6 +90,8 @@ jobs:
           expected=$(find shaders -maxdepth 1 -name '*.frag' -printf '%f\n' | sed 's/\.frag$/.webp/' | sort)
           actual=$(find site/gallery -maxdepth 1 -name '*.webp' -printf '%f\n' | sort)
           test "$expected" = "$actual"
+          documented=$(sed -n 's@.*gallery/\([^/]*\.webp\)).*@\1@p' docs/shader-gallery.md | sort)
+          test "$expected" = "$documented"
           du -sh site
 
       - name: Upload GitHub Pages artifact

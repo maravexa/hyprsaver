@@ -1,0 +1,28 @@
+version = 1
+
+[colors]
+background = "#102030"
+foreground = "#e3e6e9"
+accent     = "#1456ab"
+urgent     = "#cc0000"
+surface    = "#253545"
+overlay    = "#578fac"
+emphasis = "#1456ab"
+muted = "#9dafcb"
+selection = "#274a63"
+panel_background = "#212325"
+panel_foreground = "#eeeeec"
+panel_accent = "#1456ab"
+panel_separator = "#555753"
+panel_active = "#1456ab"
+panel_inactive = "#3c3b37"
+panel_active_text = "#102030"
+
+[fonts]
+family      = "Inter"
+mono_family = "JetBrains Mono"
+size        = 16.0
+
+[style]
+border_radius = 8.0
+opacity       = 0.85

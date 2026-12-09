@@ -10,6 +10,49 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  docs-links:
+    name: Documentation links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lycheeverse/lychee-action@v2.9.0
+        with:
+          args: >-
+            --offline
+            --include-fragments
+            --root-dir "${{ github.workspace }}"
+            README.md docs/guide.md docs/shader-gallery.md docs/acknowledgments.md
+          fail: true
+
+  standalone-package:
+    name: Standalone palette boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo package --locked --no-verify
+      - name: Check the packaged sources and dependencies
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import tarfile
+          import tomllib
+
+          [package] = pathlib.Path("target/package").glob("hyprsaver-*.crate")
+          with tarfile.open(package) as archive:
+              paths = [pathlib.PurePosixPath(member.name) for member in archive.getmembers()]
+              assert not any("vexa" in path.name.lower() for path in paths), paths
+              root = package.name.removesuffix(".crate")
+              manifest = tomllib.load(archive.extractfile(f"{root}/Cargo.toml"))
+              for section in ("dependencies", "build-dependencies", "dev-dependencies"):
+                  assert not any(
+                      "hyprdeck" in name or (
+                          isinstance(spec, dict) and "hyprdeck" in spec.get("package", "")
+                      )
+                      for name, spec in manifest.get(section, {}).items()
+                  )
+          PY
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

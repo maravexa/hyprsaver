@@ -43,17 +43,23 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Verify tag matches Cargo version
+        run: |
+          cargo_version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "hyprsaver") | .version')
+          test "$GITHUB_REF_NAME" = "v${cargo_version}"
+
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Install cargo-deb
-        run: cargo install cargo-deb
+        run: cargo install --locked cargo-deb
 
       - name: Build .deb package
         run: cargo deb --no-build
 
       - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm
+        run: cargo install --locked cargo-generate-rpm
 
       - name: Build .rpm package
         run: cargo generate-rpm
@@ -70,11 +76,7 @@ jobs:
           ARCHIVE="${STAGING}.tar.zst"
 
           mkdir -p "${STAGING}"
-          cp target/release/hyprsaver "${STAGING}/"
-
-          if [ -d doc ]; then
-            cp -r doc "${STAGING}/"
-          fi
+          cp target/release/hyprsaver LICENSE README.md "${STAGING}/"
 
           if [ -f examples/hyprsaver.toml ]; then
             mkdir -p "${STAGING}/examples"
@@ -93,6 +95,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
           files: |
             ${{ steps.artifacts.outputs.deb }}
             ${{ steps.artifacts.outputs.rpm }}

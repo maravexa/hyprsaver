@@ -222,9 +222,8 @@ pub fn run(
 
     // Collect all palette names for deterministic selection fallback.
     let all_palette_names: Vec<String> = palette_manager
-        .list()
-        .iter()
-        .map(|s| s.to_string())
+        .automatic_names()
+        .map(str::to_owned)
         .collect();
 
     // Initialise headless EGL and renderer once; reuse across all shaders.

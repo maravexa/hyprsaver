@@ -19,10 +19,16 @@ mod cycle;
 mod egl;
 mod headless_egl;
 mod palette;
+mod palette_provider;
 mod preview;
+mod preview_catalog;
+mod preview_config;
+mod preview_stream;
+mod preview_style;
 mod render_preview;
 mod renderer;
 mod shaders;
+mod shared_colors;
 mod shuffle;
 mod wayland;
 
@@ -36,6 +42,15 @@ enum Command {
     /// Render animated WebP previews of shaders for README galleries.
     /// Uses headless EGL — no Wayland compositor required.
     RenderPreview(render_preview::RenderPreviewArgs),
+
+    /// Stream a small live render to stdout without creating a display window.
+    PreviewStream(preview_stream::StreamArgs),
+
+    /// List the active shader/palette playlist IDs and preview defaults as JSON.
+    PreviewCatalog,
+
+    /// Preview the selected shader and palette across all outputs; no daemon or lock.
+    PreviewFullscreen(preview_catalog::PreviewSelection),
 
     /// Benchmark shader GPU cost headlessly: mean frame time per shader and
     /// the share of the daemon's frame budget it implies. No compositor required.
@@ -181,7 +196,7 @@ fn run() -> anyhow::Result<()> {
     debug!("CLI args: {:?}", cli);
 
     // Load configuration, applying CLI overrides.
-    let cfg = load_config(&cli).context("failed to load config")?;
+    let (mut cfg, config_path) = load_config(&cli).context("failed to load config")?;
     debug!("Loaded config: {:?}", cfg);
 
     // Install signal handlers so SIGTERM (from hypridle) and SIGINT (Ctrl-C)
@@ -189,8 +204,21 @@ fn run() -> anyhow::Result<()> {
     // force-exits a wedged event loop.
     let running = Arc::new(AtomicBool::new(true));
     let grace = Duration::from_millis(cfg.behavior.fade_out_ms) + SHUTDOWN_GRACE_EXTRA;
-    install_signal_handlers(Arc::clone(&running), grace)
-        .context("failed to install signal handlers")?;
+    let headless_preview = matches!(
+        &cli.command,
+        Some(Command::PreviewStream(_) | Command::PreviewCatalog)
+    );
+    let fullscreen_preview = matches!(&cli.command, Some(Command::PreviewFullscreen(_)));
+    let owns_daemon_pid = !cli.preview && cli.command.is_none();
+    if !headless_preview {
+        let signal_grace = if fullscreen_preview {
+            SHUTDOWN_GRACE_EXTRA
+        } else {
+            grace
+        };
+        install_signal_handlers(Arc::clone(&running), signal_grace, owns_daemon_pid)
+            .context("failed to install signal handlers")?;
+    }
 
     // Resolve user shader directory with new/legacy fallback.
     // TODO: Remove legacy path fallback in v0.5.0
@@ -228,8 +256,10 @@ fn run() -> anyhow::Result<()> {
     }
 
     // Start hot-reload watcher on the primary dir (silently skipped if dir doesn't exist).
-    if let Err(e) = shader_manager.watch_for_changes() {
-        log::warn!("Could not start shader watcher: {e:#}");
+    if !headless_preview && !fullscreen_preview {
+        if let Err(e) = shader_manager.watch_for_changes() {
+            log::warn!("Could not start shader watcher: {e:#}");
+        }
     }
 
     // Build extra (LUT / gradient) palette entries from config.
@@ -240,6 +270,15 @@ fn run() -> anyhow::Result<()> {
         cfg.general.palette_transition_duration,
         &cfg.general.palette,
     );
+
+    if !cli.list_shaders
+        && !cli.list_shader_playlists
+        && palette_manager.get(palette_provider::ID).is_none()
+    {
+        if let Some(entry) = palette_provider::read() {
+            palette_manager.insert_provided(entry);
+        }
+    }
 
     // Early-exit commands.
     if cli.list_shaders {
@@ -259,8 +298,40 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Explicit selectors are validated before opening EGL or any Wayland surface.
+    if matches!(&cli.command, Some(Command::PreviewCatalog)) {
+        return preview_catalog::Catalog::resolve(&cfg, &shader_manager, &palette_manager)?.print();
+    }
+    if let Some(Command::PreviewFullscreen(ref choices)) = cli.command {
+        preview_catalog::Catalog::resolve(&cfg, &shader_manager, &palette_manager)?
+            .select(&mut cfg, choices)?;
+        // The same fixed pair on every output, only for this process. No disk writes.
+        cfg.general.synced = true;
+        cfg.monitors.clear();
+        cfg.behavior.exclusive_keyboard = true;
+        cfg.behavior.fade_in_ms = 140;
+        cfg.behavior.fade_out_ms = 0;
+        cfg.behavior.dismiss_on = vec![
+            config::DismissEvent::Key,
+            config::DismissEvent::MouseClick,
+            config::DismissEvent::MouseMove,
+        ];
+        return wayland::run_preview(cfg, shader_manager, palette_manager, running);
+    }
+    if let Some(Command::PreviewStream(ref args)) = cli.command {
+        if args.selection.specified() {
+            preview_catalog::Catalog::resolve(&cfg, &shader_manager, &palette_manager)?
+                .select(&mut cfg, &args.selection)?;
+        }
+    }
+
     // Validate and wire playlists into managers (Phases 2+3).
     validate_and_apply_playlists(&cfg, &mut shader_manager, &mut palette_manager);
+
+    if let Some(Command::PreviewStream(ref args)) = cli.command {
+        return preview_stream::run(args, &cfg, &shader_manager, &palette_manager)
+            .context("preview stream failed");
+    }
 
     // Dispatch render-preview before any Wayland init.
     if let Some(Command::RenderPreview(ref args)) = cli.command {
@@ -285,6 +356,7 @@ fn run() -> anyhow::Result<()> {
         println!("Preview mode: press Q or Escape to quit, R to reload shader");
         preview::run(
             cfg,
+            config_path,
             shader_manager,
             palette_manager,
             running,
@@ -730,6 +802,10 @@ fn print_palettes(manager: &PaletteManager, cfg: &Config) {
             println!("  {name}");
         }
     }
+    if manager.provided_only(palette_provider::ID) {
+        println!("\nExternal palettes:");
+        println!("  {}  [HyprDeck]", palette_provider::ID);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -752,7 +828,11 @@ const SHUTDOWN_GRACE_EXTRA: Duration = Duration::from_secs(3);
 /// process lives, its exclusive keyboard grab holds every window in the session
 /// hostage (issue #348). Dying is always safe: the compositor tears down the
 /// layer surfaces and releases the grab.
-fn install_signal_handlers(running: Arc<AtomicBool>, grace: Duration) -> anyhow::Result<()> {
+fn install_signal_handlers(
+    running: Arc<AtomicBool>,
+    grace: Duration,
+    owns_daemon_pid: bool,
+) -> anyhow::Result<()> {
     let mut signals =
         Signals::new([SIGTERM, SIGINT]).context("could not create signal iterator")?;
 
@@ -772,11 +852,11 @@ fn install_signal_handlers(running: Arc<AtomicBool>, grace: Duration) -> anyhow:
                         "Event loop did not exit within {:.1}s of the signal; forcing exit",
                         grace.as_secs_f32()
                     );
-                    force_exit();
+                    force_exit(owns_daemon_pid);
                 });
             } else {
                 log::warn!("Received second signal {sig}; forcing exit");
-                force_exit();
+                force_exit(owns_daemon_pid);
             }
         }
     });
@@ -789,11 +869,13 @@ fn install_signal_handlers(running: Arc<AtomicBool>, grace: Duration) -> anyhow:
 /// `process::exit` skips destructors, so the PID file is removed here by hand —
 /// but only if it still names this process, so a stuck preview never deletes a
 /// live daemon's file.
-fn force_exit() -> ! {
-    let path = pid_file_path();
-    if let Ok(contents) = std::fs::read_to_string(&path) {
-        if contents.trim() == std::process::id().to_string() {
-            let _ = std::fs::remove_file(&path);
+fn force_exit(owns_daemon_pid: bool) -> ! {
+    if owns_daemon_pid {
+        let path = pid_file_path();
+        if let Ok(contents) = std::fs::read_to_string(&path) {
+            if contents.trim() == std::process::id().to_string() {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
     std::process::exit(2);
@@ -1000,9 +1082,8 @@ fn print_palette_playlists(cfg: &Config) {
 
 /// Load config from CLI flag -> XDG path -> built-in defaults, then apply
 /// CLI overrides.
-fn load_config(cli: &Cli) -> anyhow::Result<Config> {
-    let path = cli.config.as_deref().and_then(|p| p.to_str());
-    let mut cfg = config::load_config(path)?;
+fn load_config(cli: &Cli) -> anyhow::Result<(Config, PathBuf)> {
+    let (mut cfg, destination) = config::load_config(cli.config.as_deref())?;
 
     // --shader-interval / --palette-interval are shorter aliases; the
     // explicit --shader-cycle-interval / --palette-cycle-interval take
@@ -1027,5 +1108,5 @@ fn load_config(cli: &Cli) -> anyhow::Result<Config> {
         synced,
         playlist: cli.playlist.as_deref(),
     });
-    Ok(cfg)
+    Ok((cfg, destination))
 }

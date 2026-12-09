@@ -626,6 +626,7 @@ pub fn builtin_gradient_palettes() -> Vec<(String, PaletteEntry)> {
 /// 3. Call [`Self::interpolated_palette`] each frame to get the current
 ///    single, pre-blended [`PaletteEntry`] ready for upload.
 pub struct PaletteManager {
+    has_provided_palette: bool,
     palettes: HashMap<String, PaletteEntry>,
     /// Default duration of the crossfade, in seconds. `0.0` means instant snap.
     /// Used by [`PaletteManager::begin_transition`]; can be overridden per call
@@ -733,6 +734,7 @@ impl PaletteManager {
 
         Self {
             palettes,
+            has_provided_palette: false,
             transition_duration,
             active_duration: None,
             current_name,
@@ -754,12 +756,33 @@ impl PaletteManager {
         names
     }
 
+    /// Install the external palette without adding it to automatic choices.
+    pub(crate) fn insert_provided(&mut self, entry: PaletteEntry) {
+        self.palettes
+            .insert(crate::palette_provider::ID.into(), entry);
+        self.has_provided_palette = true;
+        self.set_playlist(Vec::new());
+    }
+
+    pub(crate) fn automatic_names(&self) -> impl Iterator<Item = &str> {
+        self.list()
+            .into_iter()
+            .filter(|name| !self.provided_only(name))
+    }
+
+    pub(crate) fn provided_only(&self, name: &str) -> bool {
+        self.has_provided_palette && name == crate::palette_provider::ID
+    }
+
     /// Insert or replace a cosine palette at runtime.
     ///
     /// Used by the preview-mode palette editor so that a palette saved from
     /// the UI becomes immediately available for selection in the current
     /// session without requiring a restart.
     pub fn insert_cosine(&mut self, name: String, palette: Palette) {
+        if self.provided_only(&name) {
+            self.has_provided_palette = false;
+        }
         self.palettes.insert(name, PaletteEntry::Cosine(palette));
     }
 
@@ -773,17 +796,14 @@ impl PaletteManager {
 
     /// Return a random palette (current-time subsecond-nanos mod count).
     pub fn random(&self) -> (&str, &PaletteEntry) {
+        let names = self.automatic_names().collect::<Vec<_>>();
         let idx = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos() as usize
-            % self.palettes.len();
-        let (name, entry) = self
-            .palettes
-            .iter()
-            .nth(idx)
-            .expect("palette map non-empty");
-        (name.as_str(), entry)
+            % names.len();
+        let name = names[idx];
+        (name, &self.palettes[name])
     }
 
     /// The name of the currently active palette (palette A during a transition).
@@ -929,6 +949,11 @@ impl PaletteManager {
     /// Always resets `cycle_index` to 0; call `randomize_cycle_start()` afterward
     /// if a random starting position is desired (e.g. at screensaver startup).
     pub fn set_playlist(&mut self, names: Vec<String>) {
+        let names = if self.has_provided_palette && names.is_empty() {
+            self.automatic_names().map(str::to_owned).collect()
+        } else {
+            names
+        };
         self.cursor.set_playlist(names);
     }
 

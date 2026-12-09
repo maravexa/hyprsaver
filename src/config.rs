@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::palette::Palette;
 
@@ -25,6 +25,10 @@ use crate::palette::Palette;
 pub struct Config {
     #[serde(default)]
     pub general: GeneralConfig,
+
+    /// Whether a shared default can yield to a CLI rotation request.
+    #[serde(skip)]
+    pub(crate) inherited_palette: bool,
 
     #[serde(default)]
     pub behavior: BehaviorConfig,
@@ -378,14 +382,6 @@ pub enum ConfigPathOutcome {
 
 /// Resolve the default config path, checking the new Hyprland-ecosystem location
 /// first and falling back to the legacy location.
-pub fn resolve_config_path() -> ConfigPathOutcome {
-    let cfg_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".config"));
-    resolve_config_path_impl(
-        cfg_dir.join("hypr").join("hyprsaver.toml"),
-        cfg_dir.join("hyprsaver").join("config.toml"),
-    )
-}
-
 /// Inner implementation that accepts explicit paths for testability.
 fn resolve_config_path_impl(new_path: PathBuf, legacy_path: PathBuf) -> ConfigPathOutcome {
     match (new_path.exists(), legacy_path.exists()) {
@@ -399,91 +395,116 @@ fn resolve_config_path_impl(new_path: PathBuf, legacy_path: PathBuf) -> ConfigPa
     }
 }
 
-/// Resolve the path to *write* config to: an existing new path wins, then an
-/// existing legacy path, else the new path (to be created by the caller).
-/// Mirrors `resolve_config_path()` priorities so saves land where loads look.
-pub fn save_config_path() -> PathBuf {
-    let cfg_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".config"));
-    save_config_path_impl(
-        cfg_dir.join("hypr").join("hyprsaver.toml"),
-        cfg_dir.join("hyprsaver").join("config.toml"),
-    )
-}
-
-/// Inner implementation that accepts explicit paths for testability.
-fn save_config_path_impl(new_path: PathBuf, legacy_path: PathBuf) -> PathBuf {
-    match resolve_config_path_impl(new_path.clone(), legacy_path) {
-        ConfigPathOutcome::New(p) | ConfigPathOutcome::Both { new: p, .. } => p,
-        ConfigPathOutcome::Legacy(p) => p,
-        ConfigPathOutcome::NotFound => new_path,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Config loading
 // ---------------------------------------------------------------------------
 
-/// Resolve and load the config file.
-///
-/// - If `path` is `Some`, read it directly (returns an error if the file is missing).
-///   The migration fallback logic only applies to the default path resolution.
-/// - Otherwise, check `$XDG_CONFIG_HOME/hypr/hyprsaver.toml` (new) then
-///   `$XDG_CONFIG_HOME/hyprsaver/config.toml` (legacy, deprecated).
-/// - If no file is found, returns `Config::default()` (zero-config mode).
-///
-/// # Deprecation warnings
-/// If only the legacy path exists a warning is logged asking the user to migrate.
-/// If both paths exist the new path is used and a warning is logged about the old one.
-///
-/// TODO: Remove legacy path fallback in v0.5.0
-pub fn load_config(path: Option<&str>) -> anyhow::Result<Config> {
+/// Honor explicit Saver choices, including cycle, playlists, and a user palette named hyprcube.
+fn with_shared_palette(source: &str) -> Result<Config, toml::de::Error> {
+    let shared = dirs::config_dir()
+        .and_then(|dir| crate::shared_colors::SharedColors::read(&dir))
+        .or_else(crate::shared_colors::SharedColors::installed_default);
+    resolve_palette_config(source, shared)
+}
+
+fn resolve_palette_config(
+    source: &str,
+    shared: Option<crate::shared_colors::SharedColors>,
+) -> Result<Config, toml::de::Error> {
+    let mut cfg: Config = toml::from_str(source)?;
+    let doc: toml::Table = toml::from_str(source)?;
+    let explicit = doc.get("general").is_some_and(|g| {
+        ["palette", "palette_cycle", "palette_playlist"]
+            .iter()
+            .any(|key| g.get(*key).is_some())
+    });
+    let default_playlist = cfg
+        .playlists
+        .get("default")
+        .is_some_and(|pl| !pl.palettes.is_empty())
+        || cfg.palette_playlists.contains_key("default");
+    cfg.inherited_palette = !explicit && !default_playlist;
+    let Some(colors) = shared else {
+        return Ok(cfg);
+    };
+    if !cfg.palettes.contains_key("hyprcube")
+        && !cfg.palette_entries.iter().any(|p| p.name == "hyprcube")
+    {
+        let roles = [
+            colors.background,
+            colors.surface,
+            colors.accent,
+            colors.emphasis.unwrap_or(colors.urgent),
+            colors.foreground,
+        ];
+        let stops = roles
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| GradientStopConfig {
+                position: i as f32 / 4.0,
+                color: format!("#{}", &s.trim_start_matches('#')[..6]),
+            })
+            .collect();
+        cfg.palette_entries.push(PaletteConfigEntry {
+            name: "hyprcube".into(),
+            kind: "gradient".into(),
+            path: None,
+            stops: Some(stops),
+        });
+    }
+    if cfg.inherited_palette {
+        cfg.general.palette = "hyprcube".into();
+    }
+    Ok(cfg)
+}
+
+/// Load configuration and retain its destination for subsequent preview saves.
+pub fn load_config(path: Option<&Path>) -> anyhow::Result<(Config, PathBuf)> {
+    let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".config"));
+    load_config_in(path, &config_dir)
+}
+
+fn load_config_in(path: Option<&Path>, config_dir: &Path) -> anyhow::Result<(Config, PathBuf)> {
     use anyhow::Context;
 
-    if let Some(explicit) = path {
-        let content = std::fs::read_to_string(explicit)
-            .with_context(|| format!("failed to read config file: {explicit}"))?;
-        let config = toml::from_str::<Config>(&content)
-            .with_context(|| format!("failed to parse config file: {explicit}"))?;
-        return Ok(config);
-    }
+    let destination = if let Some(path) = path {
+        path.to_path_buf()
+    } else {
+        let new = config_dir.join("hypr/hyprsaver.toml");
+        match resolve_config_path_impl(new.clone(), config_dir.join("hyprsaver/config.toml")) {
+            ConfigPathOutcome::New(path) => path,
+            ConfigPathOutcome::Legacy(path) => {
+                log::warn!(
+                    "Deprecated config {}; migrate to {}",
+                    path.display(),
+                    new.display()
+                );
+                path
+            }
+            ConfigPathOutcome::Both { new, legacy } => {
+                log::warn!(
+                    "Using {}; ignoring deprecated {}",
+                    new.display(),
+                    legacy.display()
+                );
+                new
+            }
+            ConfigPathOutcome::NotFound => {
+                log::info!("No config file found, using defaults");
+                return Ok((with_shared_palette("")?, std::path::absolute(new)?));
+            }
+        }
+    };
 
-    // TODO: Remove legacy path fallback in v0.5.0
-    match resolve_config_path() {
-        ConfigPathOutcome::New(p) => {
-            let content = std::fs::read_to_string(&p)
-                .with_context(|| format!("failed to read config file: {}", p.display()))?;
-            toml::from_str::<Config>(&content)
-                .with_context(|| format!("failed to parse config file: {}", p.display()))
-        }
-        ConfigPathOutcome::Legacy(p) => {
-            log::warn!(
-                "Config found at {} — this path is deprecated. \
-                 Please move your config to ~/.config/hypr/hyprsaver.toml",
-                p.display()
-            );
-            let content = std::fs::read_to_string(&p)
-                .with_context(|| format!("failed to read config file: {}", p.display()))?;
-            toml::from_str::<Config>(&content)
-                .with_context(|| format!("failed to parse config file: {}", p.display()))
-        }
-        ConfigPathOutcome::Both { new, legacy } => {
-            log::warn!(
-                "Config found at both {} and {} — using {}. \
-                 Remove the old file to silence this warning.",
-                new.display(),
-                legacy.display(),
-                new.display()
-            );
-            let content = std::fs::read_to_string(&new)
-                .with_context(|| format!("failed to read config file: {}", new.display()))?;
-            toml::from_str::<Config>(&content)
-                .with_context(|| format!("failed to parse config file: {}", new.display()))
-        }
-        ConfigPathOutcome::NotFound => {
-            log::info!("No config file found, using defaults");
-            Ok(Config::default())
-        }
-    }
+    // Follow existing profile symlinks so replacing the file preserves the link.
+    let destination = destination
+        .canonicalize()
+        .with_context(|| format!("failed to resolve config file: {}", destination.display()))?;
+    let source = std::fs::read_to_string(&destination)
+        .with_context(|| format!("failed to read config file: {}", destination.display()))?;
+    let config = with_shared_palette(&source)
+        .with_context(|| format!("failed to parse config file: {}", destination.display()))?;
+    Ok((config, destination))
 }
 
 /// CLI overrides that get applied on top of the TOML config.
@@ -506,6 +527,7 @@ impl Config {
         }
         if let Some(p) = overrides.palette {
             self.general.palette = p.to_string();
+            self.inherited_palette = false;
         }
         if let Some(interval) = overrides.shader_cycle_interval {
             self.general.shader_cycle_interval = interval;
@@ -520,6 +542,10 @@ impl Config {
             self.general.synced = s;
         }
         if let Some(pl) = overrides.playlist {
+            if self.inherited_palette && overrides.palette.is_none() {
+                self.general.palette = "cycle".into();
+                self.inherited_palette = false;
+            }
             self.general.shader_playlist = pl.to_string();
             self.general.palette_playlist = pl.to_string();
         }
@@ -534,6 +560,76 @@ impl Config {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_profiles_produce_expected_preview_gradient() {
+        let fixtures = [
+            (
+                include_str!("../tests/fixtures/palette-v1-current.toml"),
+                ["#102030", "#253545", "#1456ab", "#1456ab", "#e3e6e9"],
+            ),
+            (
+                include_str!("../tests/fixtures/palette-v1-legacy.toml"),
+                ["#010203", "#202a3b", "#1166cc", "#bb2233", "#e5efff"],
+            ),
+        ];
+        for (fixture, expected) in fixtures {
+            let config =
+                resolve_palette_config("", crate::shared_colors::SharedColors::parse(fixture))
+                    .unwrap();
+            assert_eq!(config.general.palette, "hyprcube");
+            let stops = config.palette_entries[0].stops.as_ref().unwrap();
+            assert!(stops.iter().map(|stop| stop.color.as_str()).eq(expected));
+        }
+    }
+
+    #[test]
+    fn shared_defaults_yield_to_explicit_palette_and_playlists() {
+        let colors = || crate::shared_colors::SharedColors {
+            background: "#123456".into(),
+            surface: "#bbaacc".into(),
+            accent: "#ed7601".into(),
+            foreground: "#eeeeee".into(),
+            urgent: "#ff0000".into(),
+            overlay: "#454545".into(),
+            ..Default::default()
+        };
+        let base = resolve_palette_config("", Some(colors())).unwrap();
+        assert_eq!(base.general.palette, "hyprcube");
+        assert_eq!(
+            base.palette_entries[0].stops.as_ref().unwrap()[2].color,
+            "#ed7601"
+        );
+        for input in [
+            "[general]\npalette='cycle'",
+            "[general]\npalette_playlist='warm'",
+            "[playlists.default]\npalettes=['frost']",
+        ] {
+            assert_eq!(
+                resolve_palette_config(input, Some(colors()))
+                    .unwrap()
+                    .general
+                    .palette,
+                "cycle"
+            );
+        }
+        assert_eq!(
+            resolve_palette_config("[general]\npalette='frost'", Some(colors()))
+                .unwrap()
+                .general
+                .palette,
+            "frost"
+        );
+        assert_eq!(
+            resolve_palette_config("", None).unwrap().general.palette,
+            "cycle"
+        );
+        let mut cfg = base;
+        cfg.apply_cli_overrides(CliOverrides {
+            playlist: Some("warm"),
+            ..Default::default()
+        });
+        assert_eq!(cfg.general.palette, "cycle");
+    }
     #[test]
     fn test_default_config() {
         let cfg = Config::default();
@@ -949,26 +1045,44 @@ palettes = ["rainbow", "ember"]
     }
 
     #[test]
-    fn test_missing_file_returns_default() {
-        assert!(
-            load_config(Some("/nonexistent_hyprsaver_xyz/config.toml")).is_err(),
-            "explicit nonexistent path should error"
-        );
+    fn preview_destination_follows_loaded_profile() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let new = root.join("hypr/hyprsaver.toml");
+        let legacy = root.join("hyprsaver/config.toml");
+        let custom = root.join("custom.toml");
 
-        let orig_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-
-        std::env::set_var("XDG_CONFIG_HOME", "/nonexistent_xdg_hyprsaver_test");
-
-        let result = load_config(None);
-
-        match orig_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-
-        let cfg = result.expect("load_config(None) with no file must return Ok");
+        assert!(load_config_in(Some(&custom), root).is_err());
+        let (cfg, destination) = load_config_in(None, root)?;
         assert_eq!(cfg.general.fps, 30);
-        assert_eq!(cfg.general.shader, "cycle");
+        assert_eq!(destination, new);
+        crate::preview_config::save_window_size(&destination, 900, 600)?;
+
+        std::fs::create_dir_all(legacy.parent().unwrap())?;
+        std::fs::write(&legacy, "[general]\nfps = 21")?;
+        assert_eq!(load_config_in(None, root)?.1, new);
+        std::fs::remove_file(&new)?;
+        let (cfg, destination) = load_config_in(None, root)?;
+        assert_eq!(cfg.general.fps, 21);
+        assert_eq!(destination, legacy);
+
+        let link = root.join("linked.toml");
+        std::fs::write(&custom, "[general]\nfps = 35")?;
+        std::os::unix::fs::symlink(&custom, &link)?;
+        let (cfg, destination) = load_config_in(Some(&link), root)?;
+        assert_eq!(cfg.general.fps, 35);
+        assert_eq!(destination, custom);
+        crate::preview_config::save_window_size(&destination, 901, 601)?;
+        assert!(link.is_symlink());
+        assert_eq!(
+            load_config_in(Some(&link), root)?.0.general.preview_width,
+            901
+        );
+        assert_eq!(std::fs::read_to_string(&legacy)?, "[general]\nfps = 21");
+
+        std::fs::write(&custom, "[general]\nfps = 'invalid'")?;
+        assert!(load_config_in(Some(&custom), root).is_err());
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------
@@ -1023,62 +1137,6 @@ palettes = ["rainbow", "ember"]
 
         let outcome = resolve_config_path_impl(new_path, legacy_path);
         assert_eq!(outcome, ConfigPathOutcome::NotFound);
-    }
-
-    // ---------------------------------------------------------------------------
-    // save_config_path tests
-    // ---------------------------------------------------------------------------
-
-    #[test]
-    fn test_save_config_path_new_only() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let new_path = tmp.path().join("hyprsaver.toml");
-        let legacy_path = tmp.path().join("config.toml"); // does not exist
-        std::fs::write(&new_path, "").expect("write new path");
-
-        assert_eq!(
-            save_config_path_impl(new_path.clone(), legacy_path),
-            new_path
-        );
-    }
-
-    #[test]
-    fn test_save_config_path_legacy_only() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let new_path = tmp.path().join("hyprsaver.toml"); // does not exist
-        let legacy_path = tmp.path().join("config.toml");
-        std::fs::write(&legacy_path, "").expect("write legacy path");
-
-        assert_eq!(
-            save_config_path_impl(new_path, legacy_path.clone()),
-            legacy_path
-        );
-    }
-
-    #[test]
-    fn test_save_config_path_both_exist_prefers_new() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let new_path = tmp.path().join("hyprsaver.toml");
-        let legacy_path = tmp.path().join("config.toml");
-        std::fs::write(&new_path, "").expect("write new path");
-        std::fs::write(&legacy_path, "").expect("write legacy path");
-
-        assert_eq!(
-            save_config_path_impl(new_path.clone(), legacy_path),
-            new_path
-        );
-    }
-
-    #[test]
-    fn test_save_config_path_neither_exists_returns_new_for_creation() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let new_path = tmp.path().join("hyprsaver.toml");
-        let legacy_path = tmp.path().join("config.toml");
-
-        assert_eq!(
-            save_config_path_impl(new_path.clone(), legacy_path),
-            new_path
-        );
     }
 
     // ---------------------------------------------------------------------------

@@ -10,11 +10,18 @@ Canonical tracking document for hyprsaver work. Items move between states as the
 
 ---
 
-## Active Sprint: v0.4.8
+## Release Candidate: v0.4.9
 
-No items are committed yet. Candidates from the completed v0.4.7 sprint are listed below.
+- [x] Share the preview editor appearance with HyprCube without a hard dependency.
+- [x] Expose the preview catalog and stream to HyprDeck; keep its Vexa Midnight
+  shader palette optional.
+- [x] Separate editor actions from drawing and guard edits against stale profiles.
+- [x] Align readme conventions and validate the release tag and assets.
 
-### Candidates
+Tracked separately: frame-pacing comparisons on representative hardware and
+a larger split of the renderer and Wayland surfaces.
+
+### Future Candidates
 
 - [ ] Reaction-diffusion shader on the new feedback buffers (was blocked on ping-pong FBO)
 - [ ] Trails / smoke shader using `u_prev_frame`

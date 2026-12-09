@@ -427,6 +427,10 @@ pub struct WaylandState {
     /// if fade_out_ms == 0).
     pub running: bool,
 
+    /// An explicitly selected fullscreen preview, not the idle saver.
+    preview: bool,
+    preview_failed: bool,
+
     /// True while surfaces are fading out (dismiss received, waiting for fade to finish).
     pub fading_out: bool,
 
@@ -617,7 +621,11 @@ impl WaylandState {
             qh,
             wl_surf.clone(),
             Layer::Overlay,
-            Some("hyprsaver"),
+            Some(if self.preview {
+                "hyprsaver-preview"
+            } else {
+                "hyprsaver"
+            }),
             output,
         );
         layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
@@ -674,9 +682,28 @@ impl WaylandState {
 /// Run the screensaver event loop. Blocks until exit.
 pub fn run(
     config: Config,
+    shader_manager: ShaderManager,
+    palette_manager: PaletteManager,
+    signal_flag: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    run_mode(config, shader_manager, palette_manager, signal_flag, false)
+}
+
+pub fn run_preview(
+    config: Config,
+    shader_manager: ShaderManager,
+    palette_manager: PaletteManager,
+    signal_flag: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    run_mode(config, shader_manager, palette_manager, signal_flag, true)
+}
+
+fn run_mode(
+    config: Config,
     mut shader_manager: ShaderManager,
     mut palette_manager: PaletteManager,
     signal_flag: Arc<AtomicBool>,
+    preview: bool,
 ) -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()
         .context("failed to connect to Wayland display; is WAYLAND_DISPLAY set?")?;
@@ -718,6 +745,7 @@ pub fn run(
             log::info!("EGL initialised successfully");
             Some(e)
         }
+        Err(error) if preview => return Err(error).context("fullscreen preview EGL unavailable"),
         Err(e) => {
             log::error!("EGL initialisation failed: {e:#}; rendering will be disabled");
             None
@@ -781,6 +809,8 @@ pub fn run(
         fractional_scale_manager,
         viewporter,
         running: true,
+        preview,
+        preview_failed: false,
         fading_out: false,
         config,
         shader_manager,
@@ -845,6 +875,10 @@ pub fn run(
         }
 
         if state.surfaces.is_empty() {
+            anyhow::ensure!(
+                !preview,
+                "no connected Wayland output for fullscreen preview"
+            );
             log::info!(
                 "No outputs detected on initial roundtrip; waiting for new_output callbacks"
             );
@@ -1242,6 +1276,10 @@ pub fn run(
     }
 
     log::info!("Wayland event loop exited");
+    anyhow::ensure!(
+        !state.preview_failed,
+        "could not render selected preview on all outputs"
+    );
     Ok(())
 }
 
@@ -1437,6 +1475,10 @@ impl LayerShellHandler for WaylandState {
 
                 if let Err(e) = surf.init_gl(unsafe { &*egl_ptr }, &shader_compiled, &palette) {
                     log::error!("Failed to init GL for surface: {e:#}");
+                    if self.preview {
+                        self.preview_failed = true;
+                        self.running = false;
+                    }
                 } else {
                     log::info!(
                         "GL context initialised for surface {}x{}",

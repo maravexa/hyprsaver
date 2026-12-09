@@ -1,0 +1,8 @@
+[colors]
+background = "010203"
+foreground = "#e5efff"
+accent = "#1166cc88"
+urgent = "#bb2233"
+surface = "#202a3b"
+overlay = "#778899"
+future = "preserve me"

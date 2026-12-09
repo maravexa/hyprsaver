@@ -8,19 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-09
+
+Coordinated HyprSuite release with [HyprDeck 0.2.0](https://github.com/maravexa/hyprdeck/releases/tag/v0.2.0), [HyprCube 0.2.0](https://github.com/maravexa/hyprcube/releases/tag/v0.2.0).
+
 ### Added
+- Local preview catalog and streaming integration for HyprDeck. The optional
+  `vexa-midnight` shader palette is supplied by HyprDeck, not bundled here.
+- The windowed editor uses shared HyprCube colors when installed or exported,
+  while retaining standalone defaults. Preview and Save use contrast-aware
+  labels, and editor actions are separate from drawing.
 - Reproducible shader A/B QA with preserved baselines, deterministic raw PNG
   captures (`--start-time`, `--time-step`, `--frames-dir`) and repeated timing.
 
 ### Changed
 - Matrix glyph sizing, Attitude motion/contrast, Circuit footprint optimization,
   Fibonacci dot-only pattern, Stonks continuous noise-based candles, and Mobius
-  coverage with faster half-angle distance evaluation. Six variants are integrated;
-  Wormhole remains unchanged after failed solver validation. See
+  coverage with faster half-angle distance evaluation. Six variants were
+  integrated in the first qualification round. See
   [qualification results](docs/SHADER_QA_2026-11-16.md) for AMD timings and limits,
   including Stonks's measured cost increase.
 
 ### Fixed
+- Config editing preserves profile paths and refuses to overwrite profiles
+  changed outside the editor after opening.
+- Wormhole uses a corrected first-hit marcher with a GPU regression check.
 - Benchmark compile failures return a nonzero exit status with escaped JSON errors;
   timing percentages are labelled frame budget instead of GPU utilization.
 
