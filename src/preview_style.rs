@@ -20,7 +20,7 @@ pub(crate) fn focus_ring(ui: &egui::Ui, response: &egui::Response) {
         ui.painter().rect_stroke(
             response.rect.expand(1.0),
             5.0,
-            Stroke::new(2.0, ui.visuals().text_color()),
+            Stroke::new(2.0_f32, ui.visuals().text_color()),
         );
     }
 }
@@ -93,16 +93,16 @@ fn visuals(shared: Option<&SharedColors>) -> Visuals {
     visual.faint_bg_color = surface;
     visual.override_text_color = Some(foreground);
     visual.selection.bg_fill = selection;
-    visual.selection.stroke = Stroke::new(1.0, on_color(selection));
+    visual.selection.stroke = Stroke::new(1.0_f32, on_color(selection));
     visual.widgets.inactive.weak_bg_fill = surface;
-    visual.widgets.inactive.bg_stroke = Stroke::new(1.0, separator);
-    visual.widgets.noninteractive.bg_stroke = Stroke::new(1.0, separator);
+    visual.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, separator);
+    visual.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, separator);
     visual.widgets.hovered.weak_bg_fill = surface;
-    visual.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
+    visual.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
     visual.widgets.active.weak_bg_fill = surface;
-    visual.widgets.active.bg_stroke = Stroke::new(2.0, accent);
+    visual.widgets.active.bg_stroke = Stroke::new(2.0_f32, accent);
     visual.widgets.open.weak_bg_fill = surface;
-    visual.widgets.open.bg_stroke = Stroke::new(1.0, accent);
+    visual.widgets.open.bg_stroke = Stroke::new(1.0_f32, accent);
     visual
 }
 
@@ -125,7 +125,10 @@ mod tests {
         );
         assert_eq!(
             v.widgets.active.bg_stroke,
-            Stroke::new(2.0, color(shared.panel_accent.as_deref().unwrap()).unwrap())
+            Stroke::new(
+                2.0_f32,
+                color(shared.panel_accent.as_deref().unwrap()).unwrap()
+            )
         );
         assert_eq!(color("#6adefa10"), Some(Color32::from_rgb(106, 222, 250)));
     }
