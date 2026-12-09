@@ -1,70 +1,111 @@
 #version 320 es
 precision highp float;
 
-// Fibonacci construction in a 610 × 377 rectangle. Each square carries
-// one quarter-circle. Adjacent arcs share an endpoint and tangent.
+// ---------------------------------------------------------------------------
+// hyprsaver — fibonacci.frag
+//
+// Phyllotaxis: the sunflower / pine-cone seed arrangement. Seed n sits at
+// polar (r = c·√n, θ = n·137.508°) — the golden angle — which packs seeds so
+// the eye reads consecutive Fibonacci numbers of spiral arms (13, 21, 34…).
+//
+// Animation: the head "grows" — a continuous index offset pushes every seed
+// outward while new seeds are born at the centre — and the whole pattern
+// slowly rotates. Colour follows the 21-arm parastichy family with a slow
+// radial drift and a brightness pulse travelling along the arms.
+// The dots alone define the spiral arms; no solid spiral is overlaid.
+//
+// Cost model: per pixel we only visit the seeds that can be within reach —
+// the index band |Δn| ≤ 2·r/c around the ring at the pixel's own radius,
+// which is a handful near the centre and ~50 at the screen edge. No
+// per-pixel loop over all seeds.
+//
+// u_speed_scale — animation speed multiplier (injected by prepare_shader)
+// u_zoom_scale  — seed spacing multiplier   (injected by prepare_shader)
+// ---------------------------------------------------------------------------
+
 uniform float u_time;
-uniform vec2 u_resolution;
+uniform vec2  u_resolution;
+
+const float GOLDEN_ANGLE = 2.399963229728653;   // 2π·(2 − φ) rad ≈ 137.508°
+const float PHI          = 1.618033988749895;
+const float TAU          = 6.283185307179586;
+const float SEED_SPACING = 0.040;               // c in r = c·√n (screen height = 1)
+const int   MAX_WINDOW   = 56;                  // per-side index band cap
+
+// Dave Hoskins fract hash — kept per-shader on purpose (see CLAUDE.md).
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+// Triangle-wrap: reverses direction at the seam so directional palettes
+// never show a hard discontinuity.
+float triwrap(float x) {
+    return abs(fract(x * 0.5) * 2.0 - 1.0);
+}
 
 void main() {
-    float t = u_time * u_speed_scale;
-    vec2 pixel = gl_FragCoord.xy - 0.5 * u_resolution;
-    if (u_resolution.y > u_resolution.x) pixel = vec2(pixel.y, -pixel.x);
-    vec2 viewport = vec2(max(u_resolution.x, u_resolution.y),
-                         min(u_resolution.x, u_resolution.y));
-    float unit = max(610.0 / viewport.x, 377.0 / viewport.y)
-                 * (1.12 + 0.035 * cos(t * 0.12)) / u_zoom_scale;
-    float tilt = 0.10 * sin(t * 0.09);
-    vec2 p = mat2(cos(tilt), sin(tilt), -sin(tilt), cos(tilt)) * pixel * unit
-             + vec2(-136.0, 84.5);
+    vec2  uv = (gl_FragCoord.xy - 0.5 * u_resolution) / u_resolution.y;
+    float t  = u_time * u_speed_scale;
 
-    float distanceToArc = 1e5;
-    float distanceToRule = 1e5;
-    vec2 nearestDirection = vec2(1.0, 0.0);
-    float quarter = 0.0;
-    vec2 center = vec2(0.0);
-    vec2 axis = vec2(1.0, 0.0);
-    float radius = 1.0;
-    float nextRadius = 1.0;
-    for (int i = 0; i < 14; ++i) {
-        vec2 tangent = vec2(-axis.y, axis.x);
-        vec2 local = vec2(dot(p - center, axis), dot(p - center, tangent));
-        // Project onto the first-quadrant arc, clamping to the closer tip
-        // when the radial projection falls outside the quarter-circle.
-        vec2 direction = local.x > local.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-        if (min(local.x, local.y) > 0.0) direction = normalize(local);
-        float dist = length(local - radius * direction);
-        if (dist < distanceToArc) {
-            distanceToArc = dist;
-            nearestDirection = direction;
-            quarter = float(i);
-        }
-        vec2 box = abs(local - 0.5 * radius) - 0.5 * radius;
-        float edge = length(max(box, 0.0)) + min(max(box.x, box.y), 0.0);
-        distanceToRule = min(distanceToRule, abs(edge));
+    float c    = SEED_SPACING * u_zoom_scale;
+    float grow = t * 0.8;      // seeds born per second
+    float rot  = -t * 0.06;    // global rotation, rad/s
 
-        center += (radius - nextRadius) * tangent;
-        axis = tangent;
-        float sum = radius + nextRadius;
-        radius = nextRadius;
-        nextRadius = sum;
+    float r = length(uv);
+
+    // ── Seeds ──────────────────────────────────────────────────────────────
+    // Age a = k + grow: seed k is born (a = 0) at the centre and drifts out.
+    // The ring at this pixel's radius has age (r/c)²; seeds within one
+    // spacing of the pixel have |Δa| ≤ 2·r/c + 1.
+    float a_est  = (r * r) / (c * c);
+    int   k0     = int(floor(a_est - grow + 0.5));
+    int   window = min(MAX_WINDOW, int(2.0 * r / c) + 3);
+
+    vec3 col = vec3(0.0);
+    for (int i = -window; i <= window; i++) {
+        float k = float(k0 + i);
+        float a = k + grow;
+        if (a < 0.0) continue;                       // not born yet
+
+        float sa = sqrt(a);                          // ∝ radius, smooth across neighbours
+        float rs = c * sa;
+        float an = k * GOLDEN_ANGLE + rot;
+        vec2  d  = uv - rs * vec2(cos(an), sin(an));
+        float d2 = dot(d, d);
+
+        // Seeds pop in over their first two units of age, then ripen: young
+        // seeds near the centre are small, mature seeds at the rim are larger.
+        float rad   = c * (0.30 + 0.16 * smoothstep(0.0, 400.0, a)) * smoothstep(0.0, 2.0, a);
+        float reach = 2.0 * rad;
+        if (d2 > reach * reach) continue;
+
+        float dist = sqrt(d2);
+        float core = 1.0 - smoothstep(rad * 0.7, rad, dist);
+        float halo = exp(-d2 / (rad * rad)) * 0.30;
+
+        // Colour by the seed's own angle (a colour wheel that turns with the
+        // head) plus a slow radial drift so colour streams outward with the
+        // growth. Triangle wave over one turn: forward through the palette on
+        // the first half-turn, backward on the second — continuous around the
+        // circle, so directional palettes show no seam. Note the drift uses
+        // √a (∝ radius): spatially adjacent seeds differ by 34 or 55 in index,
+        // so anything keyed on the raw index scrambles into confetti.
+        float hue   = abs(fract(an / TAU + sa * 0.02) * 2.0 - 1.0);
+        float pulse = 0.80 + 0.20 * sin(sa * 0.9 - t * 1.6);
+        float twink = 0.92 + 0.08 * sin(t * 2.7 + hash11(k) * TAU);
+
+        col += palette(hue) * (core + halo) * pulse * twink * 1.35;
     }
 
-    // A travelling crest runs along the fluted ribbon. Quarter-turn
-    // coordinates agree at each join, including when the radius changes.
-    float along = quarter + atan(nearestDirection.y, nearestDirection.x) * 0.63661977;
-    float wave = 0.5 + 0.5 * cos(along * 2.2 - t * 0.8);
-    float hue = 0.5 + 0.45 * cos(along * 0.83 - t * 0.17);
-    vec3 ink = palette(hue);
-    float width = max(0.85 * unit, 0.054 * length(p));
-    float aa = 0.65 * unit;
-    float ribbon = 1.0 - smoothstep(width - aa, width + aa, distanceToArc);
-    float flute = distanceToArc / width;
-    float highlight = exp(-14.0 * abs(flute - 0.71));
-    float bloom = exp(-distanceToArc / (width * 1.75));
-    float rule = exp(-distanceToRule / max(unit * 0.8, 0.3));
-    vec3 col = vec3(0.012, 0.015, 0.022) + palette(0.18) * (0.022 + 0.115 * rule);
-    col += ink * (0.22 * bloom + ribbon * (0.44 + 0.58 * wave));
-    col += mix(ink, vec3(1.0), 0.58) * ribbon * (0.23 + 0.67 * wave) * highlight;
-    fragColor = vec4(1.0 - exp(-1.6 * col), 1.0);
+    // Keep the phyllotaxis dot field free of the former solid spiral overlay.
+
+    // ── Soft centre glow, edge fade, tone-map ─────────────────────────────
+    col += palette(0.08) * 0.05 * exp(-r * r * 9.0);
+    col *= 1.0 - 0.85 * smoothstep(0.62, 1.02, r);
+    col  = 1.0 - exp(-col * 1.5);
+
+    fragColor = vec4(col, 1.0);
 }

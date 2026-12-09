@@ -101,7 +101,7 @@ The renderer owns GL drawing and resources. The Wayland backends own surfaces an
   | `attitude`      | Artificial-horizon instrument with simulated flight motion |
   | `waterfall`     | Stylized 2D waterfall with retro quantize-and-dither post |
   | `dots`          | Growing sunflower field of golden-angle seeds |
-  | `fibonacci`     | A fluted ribbon follows quarter-circles in successive Fibonacci squares |
+  | `fibonacci`     | Legacy name for the existing seed animation |
   | `hyperflower`   | Psychedelic kaleidoscopic flower with folded filigree and a fixed rainbow palette |
 - **Built-in palette collection**: rainbow, autumn, vaporwave, frost, ember, ocean, monochrome, sunset, aurora, midnight
 - Configurable FPS and dismiss triggers

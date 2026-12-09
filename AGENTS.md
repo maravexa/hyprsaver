@@ -127,7 +127,7 @@ Shader work checklist: `hyprsaver bench <name>` before and after; visual parity 
 | fireflies     | Warm glowing wanderers drifting across a dark field, per-firefly palette colors |
 | attitude      | Artificial-horizon instrument with simulated flight motion |
 | dots          | Growing sunflower field of golden-angle seeds |
-| fibonacci     | Quarter-circle spiral in a Fibonacci square tiling with a travelling crest |
+| fibonacci     | Legacy name for the previously shipped seed animation |
 
 ## Playlist / Cycle System (v0.3.0)
 

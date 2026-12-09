@@ -197,7 +197,6 @@ shaders = [
     "geometry",
     "julia",
     "dots",
-    "fibonacci",
 ]
 
 [playlists.nature]

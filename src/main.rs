@@ -691,7 +691,7 @@ fn shader_descriptions() -> std::collections::HashMap<&'static str, &'static str
         ("dots", "Growing sunflower field of golden-angle seeds"),
         (
             "fibonacci",
-            "Luminous quarter-circle ribbon in a tiling of Fibonacci squares",
+            "Legacy name for the golden-angle seed animation",
         ),
         (
             "hyperflower",

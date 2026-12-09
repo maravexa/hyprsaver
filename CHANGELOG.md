@@ -13,11 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Coordinated HyprSuite release with [HyprDeck 0.2.0](https://github.com/maravexa/hyprdeck/releases/tag/v0.2.0), [HyprCube 0.2.0](https://github.com/maravexa/hyprcube/releases/tag/v0.2.0).
 
 ### Added
-- The golden-angle seed animation is available as `dots`. The `fibonacci`
-  built-in now draws a continuous spiral through Fibonacci squares. Saved
-  playlists and per-shader settings keep their names, and a custom
-  `fibonacci.frag` still overrides that built-in. Select `dots` to keep
-  the previous built-in appearance.
+- The golden-angle seed animation is now available as `dots`. The old
+  `fibonacci` name still plays its existing effect for compatibility with
+  saved playlists, palettes, and custom shaders.
 - Local preview catalog and streaming integration for HyprDeck. The optional
   `vexa-midnight` shader palette is supplied by HyprDeck, not bundled here.
 - The windowed editor uses shared HyprCube colors when installed or exported,

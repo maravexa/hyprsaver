@@ -143,7 +143,7 @@ pub const BUILTIN_STONKS: &str = include_str!("../shaders/stonks.frag");
 pub const BUILTIN_FIREFLIES: &str = include_str!("../shaders/fireflies.frag");
 /// Growing, rotating golden-angle seed field.
 pub const BUILTIN_DOTS: &str = include_str!("../shaders/dots.frag");
-/// A luminous ribbon following quarter-circles in successive Fibonacci squares.
+/// Legacy name for the established golden-angle seed animation.
 pub const BUILTIN_FIBONACCI: &str = include_str!("../shaders/fibonacci.frag");
 /// Psychedelic polar flower with kaleidoscopic petals, folded filigree, and a fixed
 /// cosine rainbow palette. Pure screen-space math with four bounded iterations.
