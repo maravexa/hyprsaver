@@ -1,12 +1,8 @@
 //! `preview.rs` — Windowed preview mode with egui control panel.
 //!
-//! Renders the selected shader in a resizable window split into two regions:
-//! - Left: shader viewport (fullscreen sans panel)
-//! - Right: 300-px egui control panel with collapsible sections (Shader, Palette,
-//!   Display) and shader preview thumbnails.
-//!
-//! The panel auto-collapses for windows narrower than 640px, or can be toggled
-//! with the F key. A ☰ button restores it when collapsed.
+//! An adaptive editor sits beside the live shader viewport. Its logical
+//! width also defines renderer and pointer bounds. Hide restores the full
+//! viewport; Open editor brings the controls back at any supported size.
 //!
 //! Keyboard shortcuts (the window must have keyboard focus):
 //!   Space      — pause/resume animation
@@ -65,11 +61,14 @@ use crate::{
     shaders::ShaderManager,
 };
 
-// Width of the right-side egui control panel in logical pixels.
-const PANEL_WIDTH: u32 = 300;
+const MIN_PREVIEW_WIDTH: u32 = 500;
+const MIN_PREVIEW_HEIGHT: u32 = 300;
+const OPEN_EDITOR_WIDTH: f32 = 110.0;
 
-/// Below this window width (logical pixels) the panel collapses to an overlay.
-const PANEL_COLLAPSE_THRESHOLD: u32 = 640;
+/// A single logical boundary for GL, egui and Wayland pointer input.
+fn editor_width(width: u32) -> u32 {
+    (width * 2 / 5).clamp(248, 384).min(width.saturating_sub(1))
+}
 
 // ---------------------------------------------------------------------------
 // egui panel state
@@ -103,7 +102,6 @@ struct PlaylistEditorState {
     shader_playlist_name: String,
     shader_items: Vec<String>,
     selected_shader_idx: Option<usize>,
-    add_shader_selected: String,
     shader_drag_src: Option<usize>,
     shader_drag_tgt: Option<usize>,
 
@@ -111,7 +109,6 @@ struct PlaylistEditorState {
     palette_playlist_name: String,
     palette_items: Vec<String>,
     selected_palette_idx: Option<usize>,
-    add_palette_selected: String,
     palette_drag_src: Option<usize>,
     palette_drag_tgt: Option<usize>,
 
@@ -128,6 +125,47 @@ struct PlaylistEditorState {
 
     // Status message shown beneath the action buttons
     save_status: String,
+    saved: Option<PlaylistSnapshot>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PlaylistSnapshot {
+    shader_name: String,
+    palette_name: String,
+    shaders: Vec<String>,
+    palettes: Vec<String>,
+    shader_interval: u64,
+    palette_interval: u64,
+    random: bool,
+}
+
+impl PlaylistEditorState {
+    fn snapshot(&self) -> PlaylistSnapshot {
+        PlaylistSnapshot {
+            shader_name: self.shader_playlist_name.clone(),
+            palette_name: self.palette_playlist_name.clone(),
+            shaders: self.shader_items.clone(),
+            palettes: self.palette_items.clone(),
+            shader_interval: self.shader_interval,
+            palette_interval: self.palette_interval,
+            random: self.cycle_order_random,
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_none_or(|saved| saved != &self.snapshot())
+    }
+
+    fn can_save(&self) -> bool {
+        !self.shader_items.is_empty()
+            || !self.palette_items.is_empty()
+            || self
+                .saved
+                .as_ref()
+                .is_some_and(|old| !old.shaders.is_empty() || !old.palettes.is_empty())
+    }
 }
 
 /// All state for the Palette Editor tab.
@@ -212,13 +250,18 @@ struct PreviewPanelState {
     palette_editor: PaletteEditorState,
     /// Set by the "Save Config" button on the Preview tab.
     save_config_requested: bool,
-    /// While `Some(t)` and `Instant::now() < t`, the Preview tab shows a
-    /// transient "Saved ✓" toast. Cleared once the instant has passed.
-    save_config_toast_until: Option<Instant>,
+    save_shortcut_pending: bool,
+    /// Snapshot of the preview-specific fields last loaded or saved.
+    saved_preview: (String, String, f32),
+    preview_save_status: String,
+    trial_shaders: Vec<String>,
+    trial_palettes: Vec<String>,
+    trial_deadlines: (Option<Instant>, Option<Instant>),
+    trial_shader_bag: Option<crate::shuffle::ShuffleBag>,
+    trial_palette_bag: Option<crate::shuffle::ShuffleBag>,
+    profile_path: String,
     /// Set by the "⟳ Test Transition" button on the Preview tab.
     test_transition_requested: bool,
-    /// Whether the panel is collapsed (narrow window or F key toggle).
-    panel_collapsed: bool,
     /// Whether the user explicitly toggled fullscreen (F key). When true,
     /// panel stays hidden regardless of window width.
     fullscreen_mode: bool,
@@ -226,6 +269,24 @@ struct PreviewPanelState {
     show_fps: bool,
     /// Palette cross-fade transition duration in seconds.
     palette_transition_speed: f32,
+}
+
+impl PreviewPanelState {
+    fn request_context_save(&mut self) {
+        match self.active_tab {
+            PreviewTab::Preview => self.save_config_requested = true,
+            PreviewTab::Playlists if self.playlist_editor.can_save() => {
+                self.playlist_editor.save_requested = true
+            }
+            PreviewTab::PaletteEditor
+                if self.palette_editor.selected_name != NEW_PALETTE_SENTINEL
+                    || !self.palette_editor.new_name.trim().is_empty() =>
+            {
+                self.palette_editor.save_requested = true
+            }
+            _ => {}
+        }
+    }
 }
 
 /// egui resources bundled together so they can be `.take()`n out of
@@ -286,7 +347,7 @@ struct PreviewState {
 
     // egui control panel
     egui_bundle: Option<EguiBundle>,
-    cursor_pos: (f32, f32),
+    pointer_captured: bool,
     /// Accumulates egui::Events from pointer/keyboard callbacks between frames.
     egui_events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
@@ -423,9 +484,20 @@ impl PreviewState {
                         playlist_editor,
                         palette_editor,
                         save_config_requested: false,
-                        save_config_toast_until: None,
+                        save_shortcut_pending: false,
+                        saved_preview: (
+                            self.active_shader.clone(),
+                            self.active_palette.clone(),
+                            1.0,
+                        ),
+                        preview_save_status: String::new(),
+                        trial_shaders: Vec::new(),
+                        trial_palettes: Vec::new(),
+                        trial_deadlines: (None, None),
+                        trial_shader_bag: None,
+                        trial_palette_bag: None,
+                        profile_path: self.config_path.display().to_string(),
                         test_transition_requested: false,
-                        panel_collapsed: false,
                         fullscreen_mode: false,
                         show_fps: true,
                         palette_transition_speed: self.config.general.palette_transition_duration,
@@ -470,20 +542,18 @@ impl PreviewState {
             })
             .unwrap_or_default();
 
-        PlaylistEditorState {
+        let mut editor = PlaylistEditorState {
             active_subtab: PlaylistSubTab::Shaders,
 
             shader_playlist_name: self.config.general.shader_playlist.clone(),
             shader_items,
             selected_shader_idx: None,
-            add_shader_selected: String::new(),
             shader_drag_src: None,
             shader_drag_tgt: None,
 
             palette_playlist_name: self.config.general.palette_playlist.clone(),
             palette_items,
             selected_palette_idx: None,
-            add_palette_selected: String::new(),
             palette_drag_src: None,
             palette_drag_tgt: None,
 
@@ -494,7 +564,10 @@ impl PreviewState {
             save_requested: false,
             apply_requested: false,
             save_status: String::new(),
-        }
+            saved: None,
+        };
+        editor.saved = Some(editor.snapshot());
+        editor
     }
 
     /// Make the EGL context current, render one frame, and swap buffers.
@@ -529,16 +602,23 @@ impl PreviewState {
         let phys_h = self.phys_height();
         let scale = self.scale_factor.max(1) as u32;
 
-        let panel_visible = self.egui_bundle.as_mut().is_some_and(|bundle| {
-            bundle.state.panel_collapsed = self.width < PANEL_COLLAPSE_THRESHOLD;
-            !bundle.state.panel_collapsed && !bundle.state.fullscreen_mode
-        });
-        if panel_visible && !self.palette_manager.is_transitioning() {
+        let panel_visible = self
+            .egui_bundle
+            .as_ref()
+            .is_some_and(|bundle| !bundle.state.fullscreen_mode);
+        if panel_visible
+            && self
+                .egui_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.state.active_tab == PreviewTab::Preview)
+            && !self.palette_manager.is_transitioning()
+        {
             self.prepare_thumbnail();
         }
+        self.tick_trial(now);
 
         let panel_w_phys = if panel_visible {
-            PANEL_WIDTH * scale
+            editor_width(self.width) * scale
         } else {
             0
         };
@@ -658,37 +738,34 @@ impl PreviewState {
         let thumbnail_textures = &mut self.thumbnail_textures;
 
         let full_output = bundle.ctx.run(raw_input, |ctx| {
-            let panel_hidden = bundle.state.panel_collapsed || bundle.state.fullscreen_mode;
+            let panel_hidden = bundle.state.fullscreen_mode;
 
             if !panel_hidden {
                 draw_panel(
                     ctx,
+                    editor_width(self.width) as f32,
                     &mut bundle.state,
-                    &shader_list,
-                    &palette_list,
-                    &cosine_palettes,
-                    &palette_gradients,
-                    thumbnail_textures,
+                    EditorCatalog {
+                        shaders: &shader_list,
+                        palettes: &palette_list,
+                        cosine_palettes: &cosine_palettes,
+                        gradients: &palette_gradients,
+                        thumbnails: thumbnail_textures,
+                    },
                 );
             }
 
-            // ☰ hamburger button — shown when panel is collapsed/hidden
+            if std::mem::take(&mut bundle.state.save_shortcut_pending)
+                && !bundle.state.fullscreen_mode
+            {
+                bundle.state.request_context_save();
+            }
+
             if panel_hidden {
-                egui::Area::new(egui::Id::new("hamburger_btn"))
-                    .fixed_pos(egui::Pos2::new(logical_w - 40.0, 8.0))
+                egui::Area::new(egui::Id::new("open-editor"))
+                    .fixed_pos(egui::Pos2::new(logical_w - OPEN_EDITOR_WIDTH, 8.0))
                     .show(ctx, |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("☰")
-                                        .size(20.0)
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .fill(egui::Color32::from_rgba_unmultiplied(30, 30, 40, 180)),
-                            )
-                            .clicked()
-                        {
-                            bundle.state.panel_collapsed = false;
+                        if crate::preview_style::button(ui, "Open editor", false, true).clicked() {
                             bundle.state.fullscreen_mode = false;
                         }
                     });
@@ -853,6 +930,15 @@ impl PreviewState {
             .map(|s| s.to_string())
             .collect();
         shader_list.sort();
+        if let Some(trial) = self
+            .egui_bundle
+            .as_ref()
+            .map(|b| &b.state.trial_shaders)
+            .filter(|items| !items.is_empty())
+        {
+            shader_list.clone_from(trial);
+        }
+
         if shader_list.is_empty() {
             return;
         }
@@ -870,7 +956,9 @@ impl PreviewState {
                 if r.load_shader(&src).is_ok() {
                     self.active_shader = next_name.clone();
                     if let Some(ref mut bundle) = self.egui_bundle {
-                        bundle.state.selected_shader = next_name.clone();
+                        if bundle.state.trial_shaders.is_empty() {
+                            bundle.state.selected_shader = next_name.clone();
+                        }
                         bundle.state.status_message = format!("Loaded '{next_name}'");
                     }
                     if let Some(win) = &self.window {
@@ -892,6 +980,15 @@ impl PreviewState {
             .map(|p| p.to_string())
             .collect();
         palette_list.sort();
+        if let Some(trial) = self
+            .egui_bundle
+            .as_ref()
+            .map(|b| &b.state.trial_palettes)
+            .filter(|items| !items.is_empty())
+        {
+            palette_list.clone_from(trial);
+        }
+
         if palette_list.is_empty() {
             return;
         }
@@ -909,7 +1006,9 @@ impl PreviewState {
                 r.set_palette(&palette).ok();
             }
             if let Some(ref mut bundle) = self.egui_bundle {
-                bundle.state.selected_palette = next_name.clone();
+                if bundle.state.trial_palettes.is_empty() {
+                    bundle.state.selected_palette = next_name.clone();
+                }
                 bundle.state.status_message = format!("Palette '{next_name}'");
             }
             log::info!("preview: cycled to palette '{next_name}'");
@@ -1025,12 +1124,12 @@ pub fn run(
     let window = xdg_shell.create_window(wl_surf, WindowDecorations::ServerDefault, &qh);
     window.set_title(format!("hyprsaver preview — {active_shader}"));
     window.set_app_id("hyprsaver");
-    window.set_min_size(Some((PANEL_WIDTH + 400, 300)));
+    window.set_min_size(Some((MIN_PREVIEW_WIDTH, MIN_PREVIEW_HEIGHT)));
     // Commit to request the initial configure from the compositor.
     window.wl_surface().commit();
 
     // Use config-persisted window size, or 1280×720 default.
-    let initial_w = config.general.preview_width.max(PANEL_WIDTH + 200);
+    let initial_w = config.general.preview_width.max(MIN_PREVIEW_WIDTH);
     let initial_h = config.general.preview_height.max(300);
 
     let now = Instant::now();
@@ -1064,7 +1163,7 @@ pub fn run(
         pointer: None,
         signal_flag,
         egui_bundle: None,
-        cursor_pos: (0.0, 0.0),
+        pointer_captured: false,
         egui_events: Vec::new(),
         modifiers: egui::Modifiers::default(),
         paused: false,
@@ -1334,12 +1433,12 @@ impl WindowHandler for PreviewState {
     ) {
         let (new_w, new_h) = configure.new_size;
         // Use compositor suggestion but enforce minimum width for the panel.
-        let default_w = self.config.general.preview_width.max(PANEL_WIDTH + 200);
+        let default_w = self.config.general.preview_width.max(MIN_PREVIEW_WIDTH);
         let default_h = self.config.general.preview_height.max(300);
         let w = new_w
             .map(|v| v.get())
             .unwrap_or(default_w)
-            .max(PANEL_WIDTH + 200);
+            .max(MIN_PREVIEW_WIDTH);
         let h = new_h.map(|v| v.get()).unwrap_or(default_h);
 
         let was_configured = self.configured;
@@ -1469,13 +1568,16 @@ impl KeyboardHandler for PreviewState {
         _serial: u32,
         event: KeyEvent,
     ) {
-        if self.modifiers.ctrl && matches!(event.keysym, Keysym::s | Keysym::S) {
+        if self.modifiers.ctrl
+            && !self.modifiers.alt
+            && matches!(event.keysym, Keysym::s | Keysym::S)
+        {
             if let Some(bundle) = &mut self.egui_bundle {
-                if bundle.state.active_tab == PreviewTab::Preview {
-                    bundle.state.save_config_requested = true;
-                    return;
+                if !bundle.state.fullscreen_mode {
+                    bundle.state.save_shortcut_pending = true;
                 }
             }
+            return;
         }
         // Forward to egui when a text field or widget has keyboard focus.
         let wants_kb = self
@@ -1503,7 +1605,7 @@ impl KeyboardHandler for PreviewState {
             }
         }
 
-        // App-level shortcuts — only fire when egui doesn't want keyboard.
+        // App-level shortcuts only fire when egui doesn't want keyboard.
         if !(wants_kb || self.modifiers.ctrl || self.modifiers.alt) {
             match event.keysym {
                 Keysym::q | Keysym::Q | Keysym::Escape => {
@@ -1611,24 +1713,24 @@ impl PointerHandler for PreviewState {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        // Route mouse events to egui only when the cursor is in the panel area.
-        let panel_visible = !self
+        let fullscreen = self
             .egui_bundle
             .as_ref()
-            .map(|b| b.state.panel_collapsed || b.state.fullscreen_mode)
-            .unwrap_or(false);
-        let panel_left = if panel_visible {
-            self.width as f32 - PANEL_WIDTH as f32
-        } else {
-            self.width as f32 // panel off-screen, all events go to shader area
+            .is_some_and(|b| b.state.fullscreen_mode);
+        let panel_left = self.width as f32 - editor_width(self.width) as f32;
+        let accepts = |(x, y): (f64, f64)| {
+            if fullscreen {
+                x >= f64::from(self.width) - f64::from(OPEN_EDITOR_WIDTH) && y <= 47.0
+            } else {
+                x >= f64::from(panel_left)
+            }
         };
 
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     let (x, y) = event.position;
-                    self.cursor_pos = (x as f32, y as f32);
-                    if x as f32 >= panel_left {
+                    if accepts(event.position) || self.pointer_captured {
                         self.egui_events
                             .push(egui::Event::PointerMoved(egui::Pos2::new(
                                 x as f32, y as f32,
@@ -1639,16 +1741,21 @@ impl PointerHandler for PreviewState {
                     }
                 }
                 PointerEventKind::Press { button, .. }
-                | PointerEventKind::Release { button, .. }
-                    if event.position.0 as f32 >= panel_left =>
-                {
-                    if let Some(button) = linux_btn_to_egui(button) {
-                        self.egui_events.push(egui::Event::PointerButton {
-                            pos: egui::Pos2::new(event.position.0 as f32, event.position.1 as f32),
-                            button,
-                            pressed: matches!(event.kind, PointerEventKind::Press { .. }),
-                            modifiers: self.modifiers,
-                        });
+                | PointerEventKind::Release { button, .. } => {
+                    let pressed = matches!(event.kind, PointerEventKind::Press { .. });
+                    if accepts(event.position) || (!pressed && self.pointer_captured) {
+                        if let Some(button) = linux_btn_to_egui(button) {
+                            self.pointer_captured = pressed;
+                            self.egui_events.push(egui::Event::PointerButton {
+                                pos: egui::Pos2::new(
+                                    event.position.0 as f32,
+                                    event.position.1 as f32,
+                                ),
+                                button,
+                                pressed,
+                                modifiers: self.modifiers,
+                            });
+                        }
                     }
                 }
                 PointerEventKind::Leave { .. } => {
@@ -1659,10 +1766,9 @@ impl PointerHandler for PreviewState {
                     vertical,
                     ..
                 } => {
-                    // Forward scroll events to egui regardless of cursor position
-                    // so that dropdowns and scroll areas inside the panel respond
-                    // to the mouse wheel.
-                    //
+                    if !accepts(event.position) {
+                        continue;
+                    }
                     // egui convention: positive delta = content moves in that direction
                     // (positive Y = content moves down). Wayland sends positive axis
                     // values for "scroll down" (content should move up), so we negate.
@@ -1703,7 +1809,6 @@ impl PointerHandler for PreviewState {
                         });
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -1720,83 +1825,176 @@ impl ProvidesRegistryState for PreviewState {
 // egui panel drawing (free function — no access to PreviewState)
 // ---------------------------------------------------------------------------
 
+struct EditorCatalog<'a> {
+    shaders: &'a [String],
+    palettes: &'a [String],
+    cosine_palettes: &'a std::collections::BTreeMap<String, Palette>,
+    gradients: &'a std::collections::HashMap<String, Vec<egui::Color32>>,
+    thumbnails: &'a mut std::collections::HashMap<String, egui::TextureHandle>,
+}
+
 fn draw_panel(
     ctx: &egui::Context,
+    width: f32,
     state: &mut PreviewPanelState,
-    shader_list: &[String],
-    palette_list: &[String],
-    cosine_palettes: &std::collections::BTreeMap<String, Palette>,
-    palette_gradients: &std::collections::HashMap<String, Vec<egui::Color32>>,
-    thumbnail_textures: &mut std::collections::HashMap<String, egui::TextureHandle>,
+    catalog: EditorCatalog<'_>,
 ) {
     egui::SidePanel::right("control_panel")
-        .exact_width(PANEL_WIDTH as f32)
+        .exact_width(width)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.heading("hyprsaver");
-            ui.add_space(2.0);
-            ui.separator();
-
-            let tab_w = (ui.available_width() - ui.spacing().item_spacing.x * 2.0) / 3.0;
+            ui.horizontal(|ui| {
+                ui.heading("HyprSaver");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::preview_style::button(ui, "Hide", false, true)
+                        .on_hover_text("Hide the editor; Open editor brings it back")
+                        .clicked()
+                    {
+                        state.fullscreen_mode = true;
+                    }
+                });
+            });
             ui.add_space(4.0);
+            let tab_w = (ui.available_width() - ui.spacing().item_spacing.x * 2.0) / 3.0;
             ui.horizontal(|ui| {
                 for (tab, label) in [
                     (PreviewTab::Preview, "Preview"),
                     (PreviewTab::Playlists, "Playlists"),
-                    (PreviewTab::PaletteEditor, "Palette"),
+                    (
+                        PreviewTab::PaletteEditor,
+                        if width < 290.0 {
+                            "Palette"
+                        } else {
+                            "Palette Editor"
+                        },
+                    ),
                 ] {
-                    let selected = state.active_tab == tab;
-                    let accent = crate::preview_style::action_accent(ui);
-                    let label = if selected {
-                        egui::RichText::new(label).color(crate::preview_style::on_color(accent))
-                    } else {
-                        egui::RichText::new(label)
-                    };
-                    let button = egui::Button::new(label)
-                        .rounding(4.0)
-                        .min_size(egui::vec2(tab_w, 26.0));
-                    let response = ui.add(if selected {
-                        button.fill(accent)
-                    } else {
-                        button
-                    });
-                    crate::preview_style::focus_ring(ui, &response);
-                    if response.clicked() {
+                    if crate::preview_style::tab(ui, label, state.active_tab == tab, tab_w)
+                        .clicked()
+                    {
                         state.active_tab = tab;
                     }
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             ui.separator();
-            ui.add_space(6.0);
 
-            match state.active_tab {
-                PreviewTab::Preview => {
-                    draw_preview_tab(
-                        ui,
-                        state,
-                        shader_list,
-                        palette_list,
-                        palette_gradients,
-                        thumbnail_textures,
-                    );
-                }
-                PreviewTab::Playlists => {
-                    draw_playlists_tab(
-                        ui,
-                        state,
-                        shader_list,
-                        palette_list,
-                        palette_gradients,
-                        thumbnail_textures,
-                    );
-                }
-                PreviewTab::PaletteEditor => {
-                    draw_palette_editor_tab(ui, state, cosine_palettes, palette_gradients);
-                }
-            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(
+                    ui.available_width(),
+                    (ui.available_height() - 76.0).max(105.0),
+                ),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_height(ui.available_height());
+                    match state.active_tab {
+                        PreviewTab::Preview => draw_preview_tab(
+                            ui,
+                            state,
+                            catalog.shaders,
+                            catalog.palettes,
+                            catalog.gradients,
+                            catalog.thumbnails,
+                        ),
+                        PreviewTab::Playlists => {
+                            draw_playlists_tab(ui, state, catalog.shaders, catalog.palettes)
+                        }
+                        PreviewTab::PaletteEditor => draw_palette_editor_tab(
+                            ui,
+                            state,
+                            catalog.cosine_palettes,
+                            catalog.gradients,
+                        ),
+                    }
+                },
+            );
+            draw_editor_footer(ui, state);
         });
+}
+
+fn draw_editor_footer(ui: &mut egui::Ui, state: &mut PreviewPanelState) {
+    let (try_label, save_label, enabled, modified, status) = match state.active_tab {
+        PreviewTab::Preview => (
+            "Try in preview",
+            "Save to profile",
+            true,
+            state.saved_preview.0 != state.selected_shader
+                || state.saved_preview.1 != state.selected_palette
+                || state.saved_preview.2 != state.speed,
+            state.preview_save_status.as_str(),
+        ),
+        PreviewTab::Playlists => (
+            "Try playlist",
+            "Save playlist",
+            state.playlist_editor.can_save(),
+            state.playlist_editor.changed(),
+            state.playlist_editor.save_status.as_str(),
+        ),
+        PreviewTab::PaletteEditor => {
+            let ed = &state.palette_editor;
+            (
+                "Reset",
+                "Save palette",
+                ed.selected_name != NEW_PALETTE_SENTINEL || !ed.new_name.trim().is_empty(),
+                ed.current != ed.original || !ed.new_name.trim().is_empty(),
+                ed.save_status.as_str(),
+            )
+        }
+    };
+    ui.separator();
+    let path = std::path::Path::new(&state.profile_path);
+    let file = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("profile");
+    let line = if modified {
+        "Unsaved changes"
+    } else if status.is_empty() {
+        "No pending changes"
+    } else {
+        status
+    };
+    ui.add(egui::Label::new(egui::RichText::new(format!("{file}  ·  {line}")).small()).truncate())
+        .on_hover_text(format!(
+            "Save destination: {}
+{}",
+            state.profile_path, status
+        ));
+    if status.starts_with("Error") || status.starts_with("Save error") {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(status)
+                    .small()
+                    .color(ui.visuals().error_fg_color),
+            )
+            .truncate(),
+        )
+        .on_hover_text(status);
+    }
+    ui.horizontal(|ui| {
+        let try_enabled = state.active_tab != PreviewTab::Playlists
+            || !state.playlist_editor.shader_items.is_empty()
+            || !state.playlist_editor.palette_items.is_empty();
+        if crate::preview_style::button(ui, try_label, false, try_enabled)
+            .on_hover_text("Changes this preview only; does not write to disk")
+            .clicked()
+        {
+            match state.active_tab {
+                PreviewTab::Preview => state.preview_requested = true,
+                PreviewTab::Playlists => state.playlist_editor.apply_requested = true,
+                PreviewTab::PaletteEditor => state.palette_editor.reset_requested = true,
+            }
+        }
+        if crate::preview_style::button(ui, save_label, true, enabled)
+            .on_hover_text(format!(
+                "Write this tab only to {} • Ctrl+S",
+                state.profile_path
+            ))
+            .clicked()
+        {
+            state.request_context_save();
+        }
+    });
 }
 
 /// Draw a compact 50×body_height gradient swatch for a palette dropdown entry.
@@ -2093,80 +2291,25 @@ fn draw_preview_tab(
 
             ui.add_space(10.0);
 
-            // ── Action buttons ─────────────────────────────────────────
-            let accent = crate::preview_style::action_accent(ui);
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("Preview")
-                            .color(crate::preview_style::on_color(accent)),
-                    )
-                    .fill(accent)
-                    .min_size(egui::Vec2::new(avail_w - 8.0, 32.0)),
-                )
-                .clicked()
-            {
-                state.preview_requested = true;
-            }
-
-            ui.add_space(8.0);
             if !state.status_message.is_empty() {
-                ui.label(
-                    egui::RichText::new(&state.status_message)
-                        .small()
-                        .color(egui::Color32::from_gray(160)),
-                );
+                ui.small(&state.status_message);
             }
-
-            ui.add_space(8.0);
-            let save_accent = accent;
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("Save Config")
-                            .color(crate::preview_style::on_color(save_accent)),
-                    )
-                    .fill(save_accent)
-                    .min_size(egui::Vec2::new(avail_w - 8.0, 28.0)),
-                )
-                .on_hover_text("Write current shader/palette/speed to hyprsaver.toml")
-                .clicked()
-            {
-                state.save_config_requested = true;
-            }
-
-            // "Saved ✓" toast — visible for ~2s after a successful save.
-            if let Some(until) = state.save_config_toast_until {
-                if Instant::now() < until {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("Saved ✓")
-                            .small()
-                            .strong()
-                            .color(egui::Color32::from_rgb(0x5e, 0xd0, 0x90)),
-                    );
-                } else {
-                    state.save_config_toast_until = None;
-                }
-            }
-
-            ui.add_space(12.0);
             ui.separator();
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("Keyboard shortcuts").small().strong());
-            ui.label(
-                egui::RichText::new(
-                    "Space       pause/resume\n\
+            egui::CollapsingHeader::new("Keyboard shortcuts").show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Space       pause/resume\n\
                      ←/→         prev/next shader\n\
                      ↑/↓         prev/next palette\n\
                      R           reset time\n\
                      F           toggle fullscreen\n\
                      I           toggle FPS counter\n\
                      Esc         exit",
-                )
-                .small()
-                .monospace(),
-            );
+                    )
+                    .small()
+                    .monospace(),
+                );
+            });
         });
 }
 
@@ -2176,336 +2319,294 @@ fn draw_playlists_tab(
     state: &mut PreviewPanelState,
     shader_list: &[String],
     palette_list: &[String],
-    palette_gradients: &std::collections::HashMap<String, Vec<egui::Color32>>,
-    thumbnail_textures: &mut std::collections::HashMap<String, egui::TextureHandle>,
 ) {
-    let avail_w = ui.available_width();
-
-    // ── Sub-tab bar ──────────────────────────────────────────────────
-    // Two equal-width buttons spanning the full panel width with larger,
-    // centred text so the sub-tabs read as a proper tab bar.
-    {
-        let ed = &mut state.playlist_editor;
-        ui.horizontal(|ui| {
-            let tab_w = ui.available_width() / 2.0;
-            let tab_h = 30.0;
-
-            let shaders_active = ed.active_subtab == PlaylistSubTab::Shaders;
-            let palettes_active = ed.active_subtab == PlaylistSubTab::Palettes;
-
-            let r = ui
-                .allocate_ui_with_layout(
-                    egui::vec2(tab_w, tab_h),
-                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                    |ui| {
-                        ui.add(egui::SelectableLabel::new(
-                            shaders_active,
-                            egui::RichText::new("Shaders").size(16.0),
-                        ))
-                    },
-                )
-                .inner;
-            if r.clicked() {
-                ed.active_subtab = PlaylistSubTab::Shaders;
-            }
-
-            let r = ui
-                .allocate_ui_with_layout(
-                    egui::vec2(tab_w, tab_h),
-                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                    |ui| {
-                        ui.add(egui::SelectableLabel::new(
-                            palettes_active,
-                            egui::RichText::new("Palettes").size(16.0),
-                        ))
-                    },
-                )
-                .inner;
-            if r.clicked() {
-                ed.active_subtab = PlaylistSubTab::Palettes;
-            }
-        });
-    }
-    ui.add_space(4.0);
-    ui.separator();
-    ui.add_space(6.0);
-
+    let ed = &mut state.playlist_editor;
     egui::ScrollArea::vertical()
         .id_salt("playlists_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            let ed = &mut state.playlist_editor;
-
-            match ed.active_subtab {
-                // ── Shaders sub-tab ──────────────────────────────────
-                PlaylistSubTab::Shaders => {
-                    // a. Playlist name field
-                    ui.label(egui::RichText::new("Playlist name").small());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.shader_playlist_name)
-                            .hint_text("New Playlist")
-                            .desired_width(avail_w - 4.0),
-                    );
-                    ui.add_space(6.0);
-
-                    // b. Dropdown to select items to add
-                    // c. Add button
-                    ui.horizontal(|ui| {
-                        let available: Vec<String> = shader_list
-                            .iter()
-                            .filter(|s| !ed.shader_items.contains(*s))
-                            .cloned()
-                            .collect();
-                        let combo_text = if ed.add_shader_selected.is_empty() {
-                            "— add —"
-                        } else {
-                            &ed.add_shader_selected
-                        };
-                        let combo_w = avail_w - 48.0;
-                        egui::ComboBox::from_id_salt("add_shader_combo")
-                            .width(combo_w)
-                            .selected_text(combo_text)
-                            .show_ui(ui, |ui| {
-                                ui.set_min_width(combo_w);
-                                egui::ScrollArea::vertical()
-                                    .max_height(300.0)
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(combo_w);
-                                        shader_combo_rows(
-                                            ui,
-                                            &available,
-                                            &mut ed.add_shader_selected,
-                                            thumbnail_textures,
-                                        );
-                                    });
-                            });
-                        let can_add = !ed.add_shader_selected.is_empty()
-                            && !ed.shader_items.contains(&ed.add_shader_selected);
-                        if ui
-                            .add_enabled(
-                                can_add,
-                                egui::Button::new("+").min_size(egui::Vec2::new(28.0, 0.0)),
-                            )
-                            .clicked()
-                        {
-                            ed.shader_items.push(ed.add_shader_selected.clone());
-                            ed.add_shader_selected.clear();
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    // d. Delete button — above list so its position stays fixed
-                    //    as items are removed (prevents the button jumping up).
-                    if ui
-                        .add_enabled(
-                            ed.selected_shader_idx.is_some(),
-                            egui::Button::new("− Remove selected")
-                                .min_size(egui::Vec2::new(avail_w, 0.0)),
-                        )
-                        .clicked()
-                    {
-                        if let Some(idx) = ed.selected_shader_idx {
-                            if idx < ed.shader_items.len() {
-                                ed.shader_items.remove(idx);
-                                ed.selected_shader_idx = if ed.shader_items.is_empty() {
-                                    None
-                                } else {
-                                    Some(idx.min(ed.shader_items.len() - 1))
-                                };
-                            }
-                        }
-                    }
-
-                    ui.add_space(4.0);
-
-                    // e. Scrollable list of current playlist entries
-                    egui::ScrollArea::vertical()
-                        .id_salt("shader_list_scroll")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            draw_reorderable_list(
-                                ui,
-                                &mut ed.shader_items,
-                                &mut ed.selected_shader_idx,
-                                &mut ed.shader_drag_src,
-                                &mut ed.shader_drag_tgt,
-                            );
-                        });
-                }
-
-                // ── Palettes sub-tab ─────────────────────────────────
-                PlaylistSubTab::Palettes => {
-                    // a. Playlist name field
-                    ui.label(egui::RichText::new("Playlist name").small());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.palette_playlist_name)
-                            .hint_text("New Playlist")
-                            .desired_width(avail_w - 4.0),
-                    );
-                    ui.add_space(6.0);
-
-                    // b. Dropdown to select items to add
-                    // c. Add button
-                    ui.horizontal(|ui| {
-                        let available: Vec<String> = palette_list
-                            .iter()
-                            .filter(|s| !ed.palette_items.contains(*s))
-                            .cloned()
-                            .collect();
-                        let combo_text = if ed.add_palette_selected.is_empty() {
-                            "— add —"
-                        } else {
-                            &ed.add_palette_selected
-                        };
-                        let combo_w = avail_w - 48.0;
-                        egui::ComboBox::from_id_salt("add_palette_combo")
-                            .width(combo_w)
-                            .selected_text(combo_text)
-                            .show_ui(ui, |ui| {
-                                ui.set_min_width(combo_w);
-                                egui::ScrollArea::vertical()
-                                    .max_height(300.0)
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(combo_w);
-                                        palette_combo_rows(
-                                            ui,
-                                            &available,
-                                            &mut ed.add_palette_selected,
-                                            palette_gradients,
-                                        );
-                                    });
-                            });
-                        let can_add = !ed.add_palette_selected.is_empty()
-                            && !ed.palette_items.contains(&ed.add_palette_selected);
-                        if ui
-                            .add_enabled(
-                                can_add,
-                                egui::Button::new("+").min_size(egui::Vec2::new(28.0, 0.0)),
-                            )
-                            .clicked()
-                        {
-                            ed.palette_items.push(ed.add_palette_selected.clone());
-                            ed.add_palette_selected.clear();
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    // d. Delete button — above list so its position stays fixed
-                    //    as items are removed (prevents the button jumping up).
-                    if ui
-                        .add_enabled(
-                            ed.selected_palette_idx.is_some(),
-                            egui::Button::new("− Remove selected")
-                                .min_size(egui::Vec2::new(avail_w, 0.0)),
-                        )
-                        .clicked()
-                    {
-                        if let Some(idx) = ed.selected_palette_idx {
-                            if idx < ed.palette_items.len() {
-                                ed.palette_items.remove(idx);
-                                ed.selected_palette_idx = if ed.palette_items.is_empty() {
-                                    None
-                                } else {
-                                    Some(idx.min(ed.palette_items.len() - 1))
-                                };
-                            }
-                        }
-                    }
-
-                    ui.add_space(4.0);
-
-                    // e. Scrollable list of current playlist entries
-                    egui::ScrollArea::vertical()
-                        .id_salt("palette_list_scroll")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            draw_reorderable_list(
-                                ui,
-                                &mut ed.palette_items,
-                                &mut ed.selected_palette_idx,
-                                &mut ed.palette_drag_src,
-                                &mut ed.palette_drag_tgt,
-                            );
-                        });
-                }
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            // ── Intervals ───────────────────────────────────────────────
+            ui.heading("Playlist");
             ui.horizontal(|ui| {
-                ui.label("Shader interval:");
+                ui.label("Name");
+                let name = match ed.active_subtab {
+                    PlaylistSubTab::Shaders => &mut ed.shader_playlist_name,
+                    PlaylistSubTab::Palettes => &mut ed.palette_playlist_name,
+                };
                 ui.add(
-                    egui::DragValue::new(&mut ed.shader_interval)
-                        .range(10_u64..=3600_u64)
-                        .speed(1.0)
-                        .suffix(" s"),
+                    egui::TextEdit::singleline(name)
+                        .hint_text("default")
+                        .desired_width(ui.available_width()),
                 );
             });
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.label("Palette interval:");
-                ui.add(
-                    egui::DragValue::new(&mut ed.palette_interval)
-                        .range(5_u64..=3600_u64)
-                        .speed(1.0)
-                        .suffix(" s"),
-                );
-            });
-
-            ui.add_space(4.0);
-
-            // ── Cycle order ─────────────────────────────────────────────
-            ui.horizontal(|ui| {
-                ui.label("Cycle order:");
-                ui.radio_value(&mut ed.cycle_order_random, true, "Random");
-                ui.radio_value(&mut ed.cycle_order_random, false, "Sequential");
-            });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            // ── Action buttons ──────────────────────────────────────────
-            let accent = crate::preview_style::action_accent(ui);
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("Save Playlist")
-                            .color(crate::preview_style::on_color(accent)),
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                for (kind, count, label) in [
+                    (PlaylistSubTab::Shaders, ed.shader_items.len(), "Shaders"),
+                    (PlaylistSubTab::Palettes, ed.palette_items.len(), "Palettes"),
+                ] {
+                    if crate::preview_style::tab(
+                        ui,
+                        &format!("{label} {count}"),
+                        ed.active_subtab == kind,
+                        width,
                     )
-                    .fill(accent)
-                    .min_size(egui::Vec2::new(avail_w, 28.0)),
-                )
-                .clicked()
-            {
-                ed.save_requested = true;
+                    .clicked()
+                    {
+                        ed.active_subtab = kind;
+                    }
+                }
+            });
+            match ed.active_subtab {
+                PlaylistSubTab::Shaders => {
+                    draw_playlist_list(
+                        ui,
+                        "shader",
+                        shader_list,
+                        &mut ed.shader_items,
+                        &mut ed.selected_shader_idx,
+                        &mut ed.shader_drag_src,
+                        &mut ed.shader_drag_tgt,
+                    );
+                }
+                PlaylistSubTab::Palettes => {
+                    draw_playlist_list(
+                        ui,
+                        "palette",
+                        palette_list,
+                        &mut ed.palette_items,
+                        &mut ed.selected_palette_idx,
+                        &mut ed.palette_drag_src,
+                        &mut ed.palette_drag_tgt,
+                    );
+                }
             }
-
-            ui.add_space(4.0);
-
-            if ui
-                .add(
-                    egui::Button::new("Apply & Restart Cycle")
-                        .min_size(egui::Vec2::new(avail_w, 28.0)),
-                )
-                .clicked()
-            {
-                ed.apply_requested = true;
+            ui.separator();
+            for (label, interval) in [
+                ("Shader interval", &mut ed.shader_interval),
+                ("Palette interval", &mut ed.palette_interval),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::DragValue::new(interval)
+                                .range(5_u64..=3600)
+                                .suffix(" s"),
+                        );
+                    });
+                });
             }
-
-            if !ed.save_status.is_empty() {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(&ed.save_status)
-                        .small()
-                        .color(egui::Color32::from_gray(160)),
-                );
+            ui.horizontal(|ui| {
+                ui.label("Cycle order");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("playlist-cycle-order")
+                        .width(98.0)
+                        .selected_text(if ed.cycle_order_random {
+                            "Random"
+                        } else {
+                            "Sequential"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut ed.cycle_order_random, true, "Random");
+                            ui.selectable_value(&mut ed.cycle_order_random, false, "Sequential");
+                        });
+                });
+            });
+            if ed.apply_requested || !ed.save_status.is_empty() {
+                ui.small(&ed.save_status);
             }
         });
+}
+
+enum QueueEdit {
+    Move(usize, usize),
+    Remove(usize),
+}
+
+fn change_queue(items: &mut Vec<String>, selected: &mut Option<usize>, edit: QueueEdit) {
+    match edit {
+        QueueEdit::Move(from, to) if from < items.len() && to < items.len() => {
+            let item = items.remove(from);
+            items.insert(to, item);
+            *selected = Some(to);
+        }
+        QueueEdit::Remove(index) if index < items.len() => {
+            items.remove(index);
+            *selected = items.len().checked_sub(1).map(|last| index.min(last));
+        }
+        _ => {}
+    }
+}
+
+fn draw_playlist_list(
+    ui: &mut egui::Ui,
+    kind: &str,
+    library: &[String],
+    items: &mut Vec<String>,
+    selected: &mut Option<usize>,
+    drag_src: &mut Option<usize>,
+    drag_tgt: &mut Option<usize>,
+) {
+    ui.push_id(kind, |ui| {
+        let pending = ui.make_persistent_id("queue-focus-after-edit");
+        if let Some(target) = ui
+            .ctx()
+            .data_mut(|data| data.remove_temp::<Option<egui::Id>>(pending).flatten())
+        {
+            ui.memory_mut(|m| m.request_focus(target));
+        }
+        let mut edit = None;
+        let mut row_focus = Vec::new();
+        let mut counts = std::collections::HashMap::new();
+        if items.is_empty() {
+            ui.small(format!("No {kind}s yet. Add one below."));
+        }
+        for (index, item) in items.iter().enumerate() {
+            let occurrence = counts.entry(item).or_insert(0_usize);
+            let row_id = ui.make_persistent_id((item, *occurrence));
+            *occurrence += 1;
+            let row_is_selected = *selected == Some(index);
+            ui.horizontal(|ui| {
+                let action_width = if row_is_selected { 145.0 } else { 0.0 };
+                ui.push_id(row_id, |ui| {
+                    let (_id, rect) = ui.allocate_space(egui::vec2(
+                        (ui.available_width() - action_width).max(50.0),
+                        28.0,
+                    ));
+                    let response = ui.interact(rect, row_id, egui::Sense::click_and_drag());
+                    let label = format!("{:02}   {item}", index + 1);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            ui.is_enabled(),
+                            row_is_selected,
+                            &label,
+                        )
+                    });
+                    let visual = ui.style().interact(&response);
+                    let fg = ui.visuals().text_color();
+                    let (fill, stroke) = if row_is_selected {
+                        (
+                            ui.visuals().selection.bg_fill,
+                            egui::Stroke::new(1.0_f32, crate::preview_style::action_accent(ui)),
+                        )
+                    } else {
+                        (visual.weak_bg_fill, visual.bg_stroke)
+                    };
+                    ui.painter().rect(rect, 4.0, fill, stroke);
+                    ui.painter().with_clip_rect(rect.shrink(3.0)).text(
+                        rect.left_center() + egui::vec2(7.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        fg,
+                    );
+                    row_focus.push(response.id);
+                    crate::preview_style::focus_ring(ui, &response);
+                    if response.clicked() || response.gained_focus() {
+                        *selected = Some(index);
+                    }
+                    if response.drag_started() {
+                        *drag_src = Some(index);
+                        *selected = Some(index);
+                    }
+                    if drag_src.is_some() {
+                        if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                            if response.rect.expand(3.0).contains(pointer) {
+                                *drag_tgt = Some(index);
+                            }
+                        }
+                        if *drag_tgt == Some(index) {
+                            ui.painter().line_segment(
+                                [response.rect.left_top(), response.rect.right_top()],
+                                egui::Stroke::new(2.0_f32, crate::preview_style::action_accent(ui)),
+                            );
+                        }
+                    }
+                    if response.has_focus() {
+                        ui.input_mut(|input| {
+                            if input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)
+                                && index > 0
+                            {
+                                edit = Some(QueueEdit::Move(index, index - 1));
+                            }
+                            if input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
+                                && index + 1 < items.len()
+                            {
+                                edit = Some(QueueEdit::Move(index, index + 1));
+                            }
+                            if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
+                                edit = Some(QueueEdit::Remove(index));
+                            }
+                        });
+                    }
+                });
+                if row_is_selected {
+                    if crate::preview_style::button(ui, "Up", false, index > 0)
+                        .on_hover_text("Move up · Alt+Up")
+                        .clicked()
+                    {
+                        edit = Some(QueueEdit::Move(index, index - 1));
+                    }
+                    if crate::preview_style::button(ui, "Down", false, index + 1 < items.len())
+                        .on_hover_text("Move down · Alt+Down")
+                        .clicked()
+                    {
+                        edit = Some(QueueEdit::Move(index, index + 1));
+                    }
+                    if crate::preview_style::button(ui, "Remove", false, true)
+                        .on_hover_text("Delete")
+                        .clicked()
+                    {
+                        edit = Some(QueueEdit::Remove(index));
+                    }
+                }
+            });
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            if let (Some(from), Some(to)) = (drag_src.take(), drag_tgt.take()) {
+                if from != to {
+                    edit = Some(QueueEdit::Move(from, to));
+                }
+            }
+        }
+        if let Some(edit) = edit {
+            let focus = match edit {
+                QueueEdit::Move(from, _) => row_focus.get(from),
+                QueueEdit::Remove(index) => row_focus
+                    .get(index + 1)
+                    .or_else(|| index.checked_sub(1).and_then(|i| row_focus.get(i))),
+            }
+            .copied();
+            change_queue(items, selected, edit);
+            if let Some(id) = focus {
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(pending, Some(id)));
+            }
+        }
+        let mut to_add = None;
+        egui::ComboBox::from_id_salt("add-item")
+            .width(112.0)
+            .selected_text(format!("+ Add {kind}"))
+            .show_ui(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(230.0)
+                    .show(ui, |ui| {
+                        for item in library.iter().filter(|item| !items.contains(item)) {
+                            if ui.selectable_label(false, item).clicked() {
+                                to_add = Some(item.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+            });
+        if let Some(item) = to_add {
+            *selected = Some(items.len());
+            items.push(item);
+        }
+        ui.small("Focus a row: Alt+Up / Alt+Down to reorder · Delete to remove");
+    });
 }
 
 /// Contents of the "Palette Editor" tab.
@@ -2547,31 +2648,34 @@ fn draw_palette_editor_tab(
             ui.label(egui::RichText::new("Palette").strong().small());
             let combo_w = avail_w - 4.0;
             let prev_selection = ed.selected_name.clone();
-            egui::ComboBox::from_id_salt("palette_editor_combo")
-                .width(combo_w)
-                .selected_text(&ed.selected_name)
-                .show_ui(ui, |ui| {
-                    ui.set_min_width(combo_w);
-                    egui::ScrollArea::vertical()
-                        .max_height(300.0)
-                        .show(ui, |ui| {
-                            ui.set_min_width(combo_w);
-                            let cosine_names: Vec<String> =
-                                cosine_palettes.keys().cloned().collect();
-                            palette_combo_rows(
-                                ui,
-                                &cosine_names,
-                                &mut ed.selected_name,
-                                palette_gradients,
-                            );
-                            ui.separator();
-                            ui.selectable_value(
-                                &mut ed.selected_name,
-                                NEW_PALETTE_SENTINEL.to_string(),
-                                NEW_PALETTE_SENTINEL,
-                            );
-                        });
-                });
+            let draft = ed.current != ed.original || !ed.new_name.trim().is_empty();
+            ui.add_enabled_ui(!draft, |ui| {
+                egui::ComboBox::from_id_salt("palette_editor_combo")
+                    .width(combo_w)
+                    .selected_text(&ed.selected_name)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(combo_w);
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(combo_w);
+                                let cosine_names: Vec<String> =
+                                    cosine_palettes.keys().cloned().collect();
+                                palette_combo_rows(
+                                    ui,
+                                    &cosine_names,
+                                    &mut ed.selected_name,
+                                    palette_gradients,
+                                );
+                                ui.separator();
+                                ui.selectable_value(
+                                    &mut ed.selected_name,
+                                    NEW_PALETTE_SENTINEL.to_string(),
+                                    NEW_PALETTE_SENTINEL,
+                                );
+                            });
+                    });
+            });
 
             // Dropdown selection changed this frame — load the new palette
             // into the sliders and mark dirty so uniforms get pushed.
@@ -2613,53 +2717,6 @@ fn draw_palette_editor_tab(
                 );
                 ui.add_space(6.0);
             }
-
-            // ── Slider rows ─────────────────────────────────────────────
-            // (a: center [0,1], b: amplitude [0,1], c: frequency [0,5], d: phase [0,1])
-            let label_col_w: f32 = 22.0;
-            let slider_col_w: f32 = ((avail_w - label_col_w - 12.0) / 3.0).max(40.0);
-
-            // Helper closure factored out so the four rows stay compact.
-            // Returns true if any of the three sliders changed this frame.
-            let row =
-                |ui: &mut egui::Ui, label: &str, vals: &mut [f32; 3], range: (f32, f32)| -> bool {
-                    let mut any_changed = false;
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            egui::Vec2::new(label_col_w, 18.0),
-                            egui::Label::new(egui::RichText::new(label).monospace().strong()),
-                        );
-                        for v in vals.iter_mut() {
-                            if ui
-                                .add_sized(
-                                    egui::Vec2::new(slider_col_w, 18.0),
-                                    egui::DragValue::new(v)
-                                        .range(range.0..=range.1)
-                                        .speed(0.01)
-                                        .fixed_decimals(2),
-                                )
-                                .changed()
-                            {
-                                any_changed = true;
-                            }
-                        }
-                    });
-                    any_changed
-                };
-
-            ui.label(egui::RichText::new("Cosine parameters").small().strong());
-            ui.add_space(2.0);
-            let mut changed = false;
-            changed |= row(ui, "a", &mut ed.current.a, (0.0, 1.0));
-            changed |= row(ui, "b", &mut ed.current.b, (0.0, 1.0));
-            changed |= row(ui, "c", &mut ed.current.c, (0.0, 5.0));
-            changed |= row(ui, "d", &mut ed.current.d, (0.0, 1.0));
-
-            if changed {
-                ed.dirty = true;
-            }
-
-            ui.add_space(10.0);
 
             // ── Gradient preview strip ─────────────────────────────────
             // Render 256 horizontally-tiled colored rects from palette(t)
@@ -2703,178 +2760,57 @@ fn draw_palette_editor_tab(
             ui.separator();
             ui.add_space(4.0);
 
-            // ── Save / Reset buttons ───────────────────────────────────
-            let accent = crate::preview_style::action_accent(ui);
-            let is_new = ed.selected_name == NEW_PALETTE_SENTINEL;
-            let save_ok = if is_new {
-                !ed.new_name.trim().is_empty()
-            } else {
-                true
-            };
-            if ui
-                .add_enabled(
-                    save_ok,
-                    egui::Button::new(
-                        egui::RichText::new("Save Palette")
-                            .color(crate::preview_style::on_color(accent)),
-                    )
-                    .fill(accent)
-                    .min_size(egui::Vec2::new(avail_w - 4.0, 28.0)),
-                )
-                .clicked()
-            {
-                ed.save_requested = true;
-            }
+            egui::CollapsingHeader::new("Advanced · cosine coefficients").show(ui, |ui| {
+                // ── Slider rows ─────────────────────────────────────────────
+                // (a: center [0,1], b: amplitude [0,1], c: frequency [0,5], d: phase [0,1])
+                let label_col_w: f32 = 22.0;
+                let slider_col_w: f32 = ((avail_w - label_col_w - 12.0) / 3.0).max(40.0);
 
-            ui.add_space(4.0);
-            if ui
-                .add(egui::Button::new("Reset").min_size(egui::Vec2::new(avail_w - 4.0, 24.0)))
-                .clicked()
-            {
-                ed.reset_requested = true;
-            }
+                // Helper closure factored out so the four rows stay compact.
+                // Returns true if any of the three sliders changed this frame.
+                let row = |ui: &mut egui::Ui,
+                           label: &str,
+                           vals: &mut [f32; 3],
+                           range: (f32, f32)|
+                 -> bool {
+                    let mut any_changed = false;
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            egui::Vec2::new(label_col_w, 18.0),
+                            egui::Label::new(egui::RichText::new(label).monospace().strong()),
+                        );
+                        for v in vals.iter_mut() {
+                            if ui
+                                .add_sized(
+                                    egui::Vec2::new(slider_col_w, 18.0),
+                                    egui::DragValue::new(v)
+                                        .range(range.0..=range.1)
+                                        .speed(0.01)
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                any_changed = true;
+                            }
+                        }
+                    });
+                    any_changed
+                };
 
-            if !ed.save_status.is_empty() {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(&ed.save_status)
-                        .small()
-                        .color(egui::Color32::from_gray(160)),
-                );
-            }
+                ui.add_space(2.0);
+                let mut changed = false;
+                changed |= row(ui, "a", &mut ed.current.a, (0.0, 1.0));
+                changed |= row(ui, "b", &mut ed.current.b, (0.0, 1.0));
+                changed |= row(ui, "c", &mut ed.current.c, (0.0, 5.0));
+                changed |= row(ui, "d", &mut ed.current.d, (0.0, 1.0));
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Tip: slider changes are applied live — no shader recompile.")
-                    .small()
-                    .color(egui::Color32::from_gray(120)),
-            );
+                if changed {
+                    ed.dirty = true;
+                }
+
+                ui.add_space(10.0);
+            });
         });
-}
-
-/// Draw a compact drag-and-drop reorderable list.
-///
-/// Each item row has a `⋮` drag handle on the left and the item name on the right.
-/// Click to select; drag to reorder (uses `Sense::drag()`).
-/// A blue insertion-point line tracks the drop target while dragging.
-///
-/// All arguments are raw `&mut` to individual `PlaylistEditorState` fields so the
-/// caller can split-borrow without holding a mutable ref to the whole struct.
-fn draw_reorderable_list(
-    ui: &mut egui::Ui,
-    items: &mut Vec<String>,
-    selected: &mut Option<usize>,
-    drag_src: &mut Option<usize>,
-    drag_tgt: &mut Option<usize>,
-) {
-    const ITEM_H: f32 = 22.0;
-
-    let avail_w = ui.available_width();
-    let n = items.len();
-
-    if n == 0 {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::Vec2::new(avail_w, ITEM_H), egui::Sense::hover());
-        ui.painter().text(
-            rect.left_center() + egui::vec2(8.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            "(empty — add items below)",
-            egui::FontId::proportional(11.0),
-            egui::Color32::from_gray(80),
-        );
-        return;
-    }
-
-    // Capture the top of the list in screen coordinates before allocating rows.
-    let list_top = ui.cursor().min.y;
-    let list_left = ui.cursor().min.x;
-
-    // Compute drag insertion point from the live pointer position.
-    if drag_src.is_some() {
-        if let Some(ptr) = ui.ctx().pointer_hover_pos() {
-            let raw = ((ptr.y - list_top) / ITEM_H).round() as i32;
-            *drag_tgt = Some(raw.clamp(0, n as i32) as usize);
-        }
-    }
-
-    for (i, item) in items.iter().enumerate() {
-        let is_selected = *selected == Some(i);
-        let is_dragging = *drag_src == Some(i);
-
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::Vec2::new(avail_w, ITEM_H),
-            egui::Sense::click_and_drag(),
-        );
-
-        let bg = if is_dragging {
-            egui::Color32::from_rgba_unmultiplied(50, 50, 75, 180)
-        } else if is_selected {
-            egui::Color32::from_rgba_unmultiplied(55, 75, 135, 220)
-        } else if resp.hovered() && drag_src.is_none() {
-            egui::Color32::from_rgba_unmultiplied(35, 35, 65, 180)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(22, 22, 38, 200)
-        };
-
-        let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, bg);
-
-        // ⋮ drag handle indicator
-        painter.text(
-            rect.left_center() + egui::vec2(6.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            "⋮",
-            egui::FontId::proportional(11.0),
-            egui::Color32::from_gray(90),
-        );
-
-        // Item label
-        painter.text(
-            rect.left_center() + egui::vec2(18.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            item,
-            egui::FontId::proportional(12.0),
-            if is_dragging {
-                egui::Color32::from_gray(130)
-            } else {
-                egui::Color32::from_gray(215)
-            },
-        );
-
-        if resp.clicked() {
-            *selected = Some(i);
-        }
-        if resp.drag_started() {
-            *drag_src = Some(i);
-            *selected = Some(i);
-        }
-    }
-
-    // Draw blue insertion-point line while dragging.
-    if let (Some(_src), Some(tgt)) = (*drag_src, *drag_tgt) {
-        let y = list_top + tgt as f32 * ITEM_H;
-        ui.painter().line_segment(
-            [egui::pos2(list_left, y), egui::pos2(list_left + avail_w, y)],
-            egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill),
-        );
-    }
-
-    // Commit drag on pointer release.
-    if ui.input(|i| i.pointer.any_released()) && drag_src.is_some() {
-        if let (Some(src), Some(tgt)) = (*drag_src, *drag_tgt) {
-            // tgt == src or tgt == src+1 both leave the item in the same slot.
-            if tgt != src && tgt != src.saturating_add(1) {
-                let item = items.remove(src);
-                let insert_at = if tgt > src { tgt - 1 } else { tgt };
-                items.insert(insert_at.min(items.len()), item);
-                *selected = Some(insert_at.min(items.len().saturating_sub(1)));
-            }
-        }
-        *drag_src = None;
-        *drag_tgt = None;
-    }
 }
 
 impl<'a> From<&'a PlaylistEditorState> for PlaylistEdit<'a> {
@@ -2936,3 +2872,35 @@ delegate_seat!(PreviewState);
 delegate_keyboard!(PreviewState);
 delegate_pointer!(PreviewState);
 delegate_registry!(PreviewState);
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn editor_keeps_a_viewport_at_compact_and_wide_sizes() {
+        for width in [500, 550, 768, 1010, 1600] {
+            let panel = editor_width(width);
+            assert!((248..=384).contains(&panel) && width - panel >= 252);
+        }
+        assert_eq!(editor_width(0), 0);
+    }
+
+    #[test]
+    fn queue_edits_follow_the_moved_item_and_select_a_neighbor_on_removal() {
+        let mut queue = vec!["a".into(), "b".into(), "c".into()];
+        let mut selected = Some(1);
+        change_queue(&mut queue, &mut selected, QueueEdit::Move(1, 2));
+        assert_eq!(queue, ["a", "c", "b"]);
+        assert_eq!(selected, Some(2));
+        change_queue(&mut queue, &mut selected, QueueEdit::Remove(2));
+        assert_eq!(queue, ["a", "c"]);
+        assert_eq!(selected, Some(1));
+        change_queue(&mut queue, &mut selected, QueueEdit::Move(1, 100));
+        assert_eq!(queue, ["a", "c"]);
+        change_queue(&mut queue, &mut selected, QueueEdit::Remove(0));
+        change_queue(&mut queue, &mut selected, QueueEdit::Remove(0));
+        assert!(queue.is_empty());
+        assert_eq!(selected, None);
+    }
+}

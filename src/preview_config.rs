@@ -72,7 +72,7 @@ fn table<'a>(doc: &'a mut Table, key: &str) -> Result<&'a mut Table> {
         .with_context(|| format!("{key} must be a TOML table"))
 }
 
-fn merge_playlist(doc: &mut Table, playlist: &PlaylistEdit<'_>, activate: bool) -> Result<()> {
+fn merge_playlist(doc: &mut Table, playlist: &PlaylistEdit<'_>, clear: (bool, bool)) -> Result<()> {
     let general = table(doc, "general")?;
     general.insert(
         "shader_cycle_interval".into(),
@@ -92,24 +92,29 @@ fn merge_playlist(doc: &mut Table, playlist: &PlaylistEdit<'_>, activate: bool) 
         .into(),
     );
     let mut entries = Vec::new();
-    for (kind, name, items, list_key) in [
-        ("shader", playlist.shader_name, playlist.shaders, "shaders"),
+    for (kind, name, items, list_key, allow_empty) in [
+        (
+            "shader",
+            playlist.shader_name,
+            playlist.shaders,
+            "shaders",
+            clear.0,
+        ),
         (
             "palette",
             playlist.palette_name,
             playlist.palettes,
             "palettes",
+            clear.1,
         ),
     ] {
-        if items.is_empty() {
+        if items.is_empty() && !allow_empty {
             continue;
         }
         let name = name.trim();
         let name = if name.is_empty() { "custom" } else { name };
         general.insert(format!("{kind}_playlist"), name.into());
-        if activate {
-            general.insert(kind.into(), "cycle".into());
-        }
+        general.insert(kind.into(), "cycle".into());
         entries.push((name, items, list_key));
     }
     for (name, items, key) in entries {
@@ -119,8 +124,12 @@ fn merge_playlist(doc: &mut Table, playlist: &PlaylistEdit<'_>, activate: bool) 
     Ok(())
 }
 
-pub fn save_playlist(path: &Path, playlist: &PlaylistEdit<'_>) -> Result<String> {
-    update_profile(path, |doc| merge_playlist(doc, playlist, true))
+pub fn save_playlist(
+    path: &Path,
+    playlist: &PlaylistEdit<'_>,
+    clear: (bool, bool),
+) -> Result<String> {
+    update_profile(path, |doc| merge_playlist(doc, playlist, clear))
 }
 
 pub fn save_palette(path: &Path, name: &str, palette: &Palette) -> Result<String> {
@@ -151,7 +160,6 @@ pub fn save_preview(
     shader: &str,
     palette: Option<&str>,
     speed: f32,
-    playlist: &PlaylistEdit<'_>,
 ) -> Result<String> {
     update_profile(path, |doc| {
         let general = table(doc, "general")?;
@@ -160,17 +168,6 @@ pub fn save_preview(
             general.insert("palette".into(), palette.into());
         }
         general.insert("speed_scale".into(), f64::from(speed).into());
-        if !playlist.shaders.is_empty() || (palette.is_some() && !playlist.palettes.is_empty()) {
-            let effective = PlaylistEdit {
-                palettes: if palette.is_some() {
-                    playlist.palettes
-                } else {
-                    &[]
-                },
-                ..*playlist
-            };
-            merge_playlist(doc, &effective, false)?;
-        }
         Ok(())
     })
 }
@@ -203,13 +200,15 @@ mod tests {
             random: false,
         };
         save_palette(&path, "custom", &Palette::default())?;
-        save_preview(&path, "julia", None, 1.25, &playlist)?;
+        save_preview(&path, "julia", None, 1.25)?;
         let doc = fs::read_to_string(&path)?.parse::<Table>()?;
         assert!(doc["general"].get("palette").is_none());
         assert!(doc["general"].get("palette_playlist").is_none());
+        assert!(doc["general"].get("shader_playlist").is_none());
+        assert!(doc.get("playlists").is_none());
         assert_eq!(doc["extension"]["keep"].as_bool(), Some(true));
 
-        save_playlist(&path, &playlist)?;
+        save_playlist(&path, &playlist, (false, false))?;
         save_window_size(&path, 1000, 600)?;
         let source = fs::read_to_string(&path)?;
         let config: Config = toml::from_str(&source)?;
@@ -217,6 +216,64 @@ mod tests {
         assert_eq!(config.general.palette, "cycle");
         assert_eq!(config.playlists["test"].palettes, ["frost"]);
         assert!(config.palettes.contains_key("custom"));
+        Ok(())
+    }
+
+    #[test]
+    fn each_save_preserves_other_profile_scopes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("custom.toml");
+        let original = r#"
+[general]
+shader = "julia"
+palette = "rainbow"
+shader_playlist = "active"
+palette_playlist = "active"
+[playlists.active]
+shaders = ["aurora"]
+palettes = ["frost"]
+[extension]
+keep = true
+"#;
+        fs::write(&path, original)?;
+        save_preview(&path, "oscilloscope", Some("groovy"), 1.5)?;
+        let preview = fs::read_to_string(&path)?.parse::<Table>()?;
+        let before = original.parse::<Table>()?;
+        assert_eq!(preview["playlists"], before["playlists"]);
+        assert_eq!(
+            preview["general"]["shader"],
+            Value::String("oscilloscope".into())
+        );
+
+        save_palette(&path, "custom", &Palette::default())?;
+        let palette = fs::read_to_string(&path)?.parse::<Table>()?;
+        assert_eq!(palette["general"], preview["general"]);
+        assert_eq!(palette["playlists"], preview["playlists"]);
+
+        let editing = PlaylistEdit {
+            shader_name: "active",
+            palette_name: "active",
+            shaders: &[],
+            palettes: &["frost".into(), "groovy".into()],
+            shader_interval: 90,
+            palette_interval: 30,
+            random: false,
+        };
+        save_playlist(&path, &editing, (true, false))?;
+        let list = fs::read_to_string(&path)?.parse::<Table>()?;
+        assert!(list["playlists"]["active"]["shaders"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            list["playlists"]["active"]["palettes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(list["palettes"], palette["palettes"]);
+        assert_eq!(list["extension"], before["extension"]);
         Ok(())
     }
 

@@ -1,10 +1,38 @@
 //! Applies editor intents after the frame; drawing cannot mutate runtime or profile state.
 use super::*;
 
+fn trial_items(
+    items: &[String],
+    automatic: &[&str],
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ordered = Vec::new();
+    for name in items {
+        if name == "all" {
+            for &entry in automatic {
+                if seen.insert(entry.to_owned()) {
+                    ordered.push(entry.to_owned());
+                }
+            }
+        } else if let Some(entry) = resolve(name) {
+            if seen.insert(entry.clone()) {
+                ordered.push(entry);
+            }
+        }
+    }
+    ordered
+}
+
 impl PreviewState {
     pub(super) fn apply_editor_actions(&mut self, state: &mut PreviewPanelState) {
         if state.preview_requested {
             state.preview_requested = false;
+            state.trial_shaders.clear();
+            state.trial_palettes.clear();
+            state.trial_deadlines = (None, None);
+            state.trial_shader_bag = None;
+            state.trial_palette_bag = None;
             let sel_shader = state.selected_shader.clone();
             let sel_palette = state.selected_palette.clone();
             let speed = state.speed;
@@ -46,8 +74,12 @@ impl PreviewState {
         if state.playlist_editor.save_requested {
             state.playlist_editor.save_requested = false;
             let ed = &state.playlist_editor;
-            match preview_config::save_playlist(&self.config_path, &PlaylistEdit::from(ed)) {
+            let clear = ed.saved.as_ref().map_or((false, false), |old| {
+                (!old.shaders.is_empty(), !old.palettes.is_empty())
+            });
+            match preview_config::save_playlist(&self.config_path, &PlaylistEdit::from(ed), clear) {
                 Ok(path) => {
+                    state.playlist_editor.saved = Some(state.playlist_editor.snapshot());
                     state.playlist_editor.save_status = format!("Saved to {path}");
                     log::info!("preview: playlist saved to {path}");
                 }
@@ -58,22 +90,76 @@ impl PreviewState {
             }
         }
 
-        // Handle "Apply & Restart Cycle" — push playlist into the live managers.
         if state.playlist_editor.apply_requested {
             state.playlist_editor.apply_requested = false;
-            let shader_items = state.playlist_editor.shader_items.clone();
-            let palette_items = state.playlist_editor.palette_items.clone();
-            self.shader_manager.set_playlist(shader_items);
-            self.palette_manager.set_playlist(palette_items);
-            self.config.general.shader_cycle_interval = state.playlist_editor.shader_interval;
-            self.config.general.palette_cycle_interval = state.playlist_editor.palette_interval;
-            self.config.general.cycle_order = if state.playlist_editor.cycle_order_random {
-                "random".to_string()
-            } else {
-                "sequential".to_string()
-            };
-            state.playlist_editor.save_status = "Applied! Cycle manager updated.".to_string();
-            log::info!("preview: playlist applied and cycle restarted");
+            let ed = &state.playlist_editor;
+            let mut shader_library = self.shader_manager.list();
+            shader_library.sort_unstable();
+            let mut palette_library: Vec<&str> = self.palette_manager.automatic_names().collect();
+            palette_library.sort_unstable();
+            state.trial_shaders = trial_items(&ed.shader_items, &shader_library, |name| {
+                if self.shader_manager.get(name).is_some() {
+                    Some(name.to_owned())
+                } else {
+                    crate::shaders::resolve_shader_alias(name).map(str::to_owned)
+                }
+            });
+            state.trial_palettes = trial_items(&ed.palette_items, &palette_library, |name| {
+                self.palette_manager.get(name).map(|_| name.to_owned())
+            });
+            let now = Instant::now();
+            let seed = crate::shuffle::seed_from_time();
+            state.trial_shader_bag = (ed.cycle_order_random && !state.trial_shaders.is_empty())
+                .then(|| crate::shuffle::ShuffleBag::new(state.trial_shaders.len(), seed));
+            state.trial_palette_bag = (ed.cycle_order_random && !state.trial_palettes.is_empty())
+                .then(|| {
+                    crate::shuffle::ShuffleBag::new(
+                        state.trial_palettes.len(),
+                        seed.wrapping_add(1),
+                    )
+                });
+            let first_shader = state
+                .trial_shader_bag
+                .as_mut()
+                .map_or(0, crate::shuffle::ShuffleBag::next);
+            let first_palette = state
+                .trial_palette_bag
+                .as_mut()
+                .map_or(0, crate::shuffle::ShuffleBag::next);
+            state.trial_deadlines = (
+                (!state.trial_shaders.is_empty())
+                    .then(|| now + Duration::from_secs(ed.shader_interval)),
+                (!state.trial_palettes.is_empty())
+                    .then(|| now + Duration::from_secs(ed.palette_interval)),
+            );
+            if let Some(name) = state.trial_shaders.get(first_shader) {
+                if let Some(source) = self.shader_manager.get_compiled(name) {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        if renderer.load_shader(source).is_ok() {
+                            self.active_shader.clone_from(name);
+                            if let Some(window) = &self.window {
+                                window.set_title(format!("hyprsaver preview — {name}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(name) = state.trial_palettes.get(first_palette) {
+                if let (Some(renderer), Some(palette)) =
+                    (self.renderer.as_mut(), self.palette_manager.get(name))
+                {
+                    if renderer.set_palette(palette).is_ok() {
+                        self.active_palette.clone_from(name);
+                    }
+                }
+            }
+            state.playlist_editor.save_status =
+                if state.trial_shaders.is_empty() && state.trial_palettes.is_empty() {
+                    "No available items to try".into()
+                } else {
+                    "Trying in preview only".into()
+                };
+            log::info!("preview: {}", state.playlist_editor.save_status);
         }
 
         // ── Palette editor: Reset button ──────────────────────────────
@@ -81,6 +167,7 @@ impl PreviewState {
             state.palette_editor.reset_requested = false;
             let original = state.palette_editor.original.clone();
             state.palette_editor.current = original;
+            state.palette_editor.new_name.clear();
             state.palette_editor.dirty = true;
             state.palette_editor.save_status = "Reset to loaded values.".to_string();
         }
@@ -247,29 +334,97 @@ impl PreviewState {
             }
         }
 
-        // ── Preview tab: "Save Config" button ─────────────────────────
         if state.save_config_requested {
             state.save_config_requested = false;
+            let selected_palette = state.selected_palette.as_str();
+            let selected_shader = state.selected_shader.as_str();
             let palette = (!self.config.inherited_palette
-                || self.active_palette != self.initial_palette)
-                .then_some(self.active_palette.as_str());
+                || selected_palette != self.initial_palette)
+                .then_some(selected_palette);
             let result = preview_config::save_preview(
                 &self.config_path,
-                &self.active_shader,
+                selected_shader,
                 palette,
                 state.speed,
-                &PlaylistEdit::from(&state.playlist_editor),
             );
             match result {
                 Ok(path) => {
-                    state.save_config_toast_until = Some(Instant::now() + Duration::from_secs(2));
+                    state.saved_preview =
+                        (selected_shader.into(), selected_palette.into(), state.speed);
+                    state.preview_save_status = "Saved preview".into();
                     log::info!("preview: config saved to {path}");
                 }
-                Err(e) => {
-                    state.status_message = format!("Save error: {e}");
-                    log::warn!("preview: save config error: {e}");
+                Err(error) => {
+                    state.preview_save_status = format!("Save error: {error}");
+                    log::warn!("preview: save config error: {error}");
                 }
             }
         }
+    }
+
+    pub(super) fn tick_trial(&mut self, now: Instant) {
+        if self.paused {
+            return;
+        }
+        let Some(bundle) = &mut self.egui_bundle else {
+            return;
+        };
+        let state = &mut bundle.state;
+        let ed = &state.playlist_editor;
+        let shader_due = state.trial_deadlines.0.is_some_and(|at| at <= now);
+        let palette_due = state.trial_deadlines.1.is_some_and(|at| at <= now);
+        if shader_due {
+            state.trial_deadlines.0 = Some(now + Duration::from_secs(ed.shader_interval));
+        }
+        if palette_due {
+            state.trial_deadlines.1 = Some(now + Duration::from_secs(ed.palette_interval));
+        }
+        let shader_step = if shader_due {
+            Some(state.trial_shader_bag.as_mut().map_or(1, |bag| {
+                let current = state
+                    .trial_shaders
+                    .iter()
+                    .position(|name| name == &self.active_shader)
+                    .unwrap_or(0);
+                bag.next() as i32 - current as i32
+            }))
+        } else {
+            None
+        };
+        let palette_step = if palette_due {
+            Some(state.trial_palette_bag.as_mut().map_or(1, |bag| {
+                let current = state
+                    .trial_palettes
+                    .iter()
+                    .position(|name| name == &self.active_palette)
+                    .unwrap_or(0);
+                bag.next() as i32 - current as i32
+            }))
+        } else {
+            None
+        };
+        if let Some(step) = shader_step {
+            self.cycle_shader(step);
+        }
+        if let Some(step) = palette_step {
+            self.cycle_palette(step);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_resolves_aliases_and_wildcards_without_pulling_in_provider_palettes() {
+        let items = ["old", "all", "missing", "provider"].map(str::to_owned);
+        let ordered = trial_items(&items, &["b", "a"], |name| match name {
+            "old" => Some("a".into()),
+            "provider" => Some("provider".into()),
+            _ => None,
+        });
+        assert_eq!(ordered, ["a", "b", "provider"]);
+        assert!(trial_items(&[], &["b", "a"], |_| None).is_empty());
     }
 }

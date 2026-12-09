@@ -18,6 +18,9 @@ Coordinated HyprSuite release with [HyprDeck 0.2.0](https://github.com/maravexa/
 - The windowed editor uses shared HyprCube colors when installed or exported,
   while retaining standalone defaults. Preview and Save use contrast-aware
   labels, and editor actions are separate from drawing.
+- The responsive editor gives the live preview more room and keeps test actions
+  separate from saving. The playlist editor can reorder with the keyboard,
+  shows the target profile, and puts gradient previews before advanced controls.
 - Reproducible shader A/B QA with preserved baselines, deterministic raw PNG
   captures (`--start-time`, `--time-step`, `--frames-dir`) and repeated timing.
 

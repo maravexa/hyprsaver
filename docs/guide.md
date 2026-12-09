@@ -490,18 +490,27 @@ If your shader contains `void mainImage(out vec4 fragColor, in vec2 fragCoord)`,
 
 ### Preview Mode — Control Panel
 
-`--preview` opens a desktop window split into two regions:
+`--preview` keeps the live shader on the left and a resizable-width editor on
+the right. Use **Hide** or **Open editor** for an unobstructed shader view.
+The editor uses HyprCube's current theme when present; it still works
+standalone and does not add theme colors to the shader palette catalogue.
 
-- **Left**: live shader viewport
-- **Right**: 300-px egui control panel
+- **Preview:** pick a shader and palette, then **Try in preview** to render
+  that pair. **Save to profile** writes the selected pair and speed only.
+- **Playlists:** name the set, then use **Add shader** or **Add palette** to
+  build the ordered list. Drag items or focus a row and use **Alt+↑ / Alt+↓**
+  to move it. **Delete** removes the focused item. **Try playlist** cycles
+  through your draft in this window without modifying the profile.
+  **Save playlist** writes the lists and cycle settings.
+- **Palette Editor:** inspect the live gradient, then open **Advanced** to
+  adjust the 12 cosine coefficients. **Reset** discards the draft;
+  **Save palette** writes the named palette only. Inherited HyprCube colors
+  are edited in HyprCube Appearance.
 
-The panel provides:
-
-| Tab | Contents |
-|-----|----------|
-| **Preview** | Shader and palette dropdowns with thumbnails, **Speed** slider (0.1× – 3.0×, applies live), **Test Transition** button for the shader crossfade |
-| **Playlists** | Build and edit `[playlists.<name>]` entries (saved to your config), **Apply & Restart Cycle** |
-| **Palette** | Palette dropdown with gradient previews, transition speed slider, **Test Palette Transition** button |
+The fixed footer shows the profile filename and status, with the full path
+on hover. **Ctrl+S** saves only the visible tab to the open profile;
+it does nothing while the editor is hidden. **Tab** / **Shift+Tab** move
+focus and **Enter** activates a control.
 
 Keyboard shortcuts when the editor is outside keyboard focus:
 
@@ -516,7 +525,7 @@ Keyboard shortcuts when the editor is outside keyboard focus:
 | `T` | Test the shader crossfade transition |
 | `I` | Toggle the FPS overlay |
 
-Ctrl+S runs Save Config when the Preview tab is active. Shaders hot-reload automatically when the file on disk changes.
+Shaders hot-reload automatically when the file on disk changes.
 
 > **Note:** The speed slider only affects the preview window — the daemon always uses `u_speed_scale = 1.0` (and `u_zoom_scale = 1.0`) unless you add those uniforms to your own shader logic.
 

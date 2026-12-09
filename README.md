@@ -30,8 +30,10 @@ Nix instructions.
 
 HyprSaver reads `$XDG_CONFIG_HOME/hypr/hyprsaver.toml`, normally under
 `~/.config`. `--config PATH` selects a profile explicitly, and the legacy
-`hyprsaver/config.toml` path is still accepted. The preview saves settings and
-window size to the profile it opened. Start with the
+`hyprsaver/config.toml` path is still accepted. The
+[preview editor](docs/guide.md#preview-mode--control-panel) keeps the shader
+visible while you edit and saves only the active tab to the profile it opened.
+Start with the
 [annotated example](examples/hyprsaver.toml) or run with defaults.
 
 If available, HyprCube's saved palette or installed Vexa preset supplies the

@@ -19,6 +19,9 @@ pub(crate) struct SharedColors {
     pub panel_active: Option<String>,
     pub panel_inactive: Option<String>,
     pub panel_active_text: Option<String>,
+    pub card_background: Option<String>,
+    pub control_border: Option<String>,
+    pub control_primary_ink: Option<String>,
 }
 
 impl SharedColors {
@@ -93,6 +96,9 @@ impl SharedColors {
                 c.panel_active.as_ref(),
                 c.panel_inactive.as_ref(),
                 c.panel_active_text.as_ref(),
+                c.card_background.as_ref(),
+                c.control_border.as_ref(),
+                c.control_primary_ink.as_ref(),
             ]
             .into_iter()
             .flatten(),
