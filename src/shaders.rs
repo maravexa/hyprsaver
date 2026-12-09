@@ -141,10 +141,9 @@ pub const BUILTIN_STONKS: &str = include_str!("../shaders/stonks.frag");
 /// Warm glowing wanderers drifting across a dark field — 20×12 cell grid, one firefly per cell,
 /// 9-cell Gaussian neighbourhood sum, per-cell Lissajous wander, brightness pulse. Lightweight tier.
 pub const BUILTIN_FIREFLIES: &str = include_str!("../shaders/fireflies.frag");
-/// Phyllotaxis sunflower head — seeds at golden-angle polar positions (r = c·√n), growing
-/// outward as new seeds are born at the centre, slow global rotation, colour by 21-arm
-/// parastichy family, faint golden log-spiral overlay. Per pixel visits only the index band
-/// |Δn| ≤ 2·r/c (≤ 56 per side). Lightweight GPU tier.
+/// Growing, rotating golden-angle seed field.
+pub const BUILTIN_DOTS: &str = include_str!("../shaders/dots.frag");
+/// A luminous ribbon following quarter-circles in successive Fibonacci squares.
 pub const BUILTIN_FIBONACCI: &str = include_str!("../shaders/fibonacci.frag");
 /// Psychedelic polar flower with kaleidoscopic petals, folded filigree, and a fixed
 /// cosine rainbow palette. Pure screen-space math with four bounded iterations.
@@ -371,6 +370,7 @@ impl ShaderManager {
             ("attitude", BUILTIN_ATTITUDE),
             ("stonks", BUILTIN_STONKS),
             ("fireflies", BUILTIN_FIREFLIES),
+            ("dots", BUILTIN_DOTS),
             ("fibonacci", BUILTIN_FIBONACCI),
             ("hyperflower", BUILTIN_HYPERFLOWER),
         ];
@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn test_builtin_shader_count() {
-        assert_eq!(manager().list().len(), 37);
+        assert_eq!(manager().list().len(), 38);
     }
 
     #[test]
@@ -947,7 +947,7 @@ mod tests {
             stems, registered,
             "shaders/*.frag files and registered built-ins must match exactly"
         );
-        assert_eq!(stems.len(), 37);
+        assert_eq!(stems.len(), 38);
     }
 
     #[test]
@@ -990,6 +990,7 @@ mod tests {
             "attitude",
             "stonks",
             "fireflies",
+            "dots",
             "fibonacci",
             "hyperflower",
         ] {
@@ -998,6 +999,40 @@ mod tests {
                 "missing built-in shader: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn fibonacci_override_and_dots_cycle_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = "void main() { fragColor = vec4(0.5); }";
+        std::fs::write(tmp.path().join("fibonacci.frag"), custom).unwrap();
+        let mut mgr = ShaderManager::new(tmp.path().to_owned()).unwrap();
+        let spiral = mgr.get("fibonacci").unwrap();
+        assert!(!spiral.builtin);
+        assert_eq!(spiral.raw, custom);
+        let dots = mgr.get("dots").unwrap();
+        assert!(dots.builtin);
+        assert_eq!(dots.raw, BUILTIN_DOTS);
+
+        let mut cfg: crate::Config = toml::from_str(
+            r#"
+            [general]
+            shader_playlist = "saved"
+            [shader_playlists.saved]
+            shaders = ["fibonacci"]
+            [playlists.both]
+            shaders = ["dots", "fibonacci"]
+            "#,
+        )
+        .unwrap();
+        let mut palettes = crate::PaletteManager::new(Default::default(), vec![], 0.0, "rainbow");
+        crate::validate_and_apply_playlists(&cfg, &mut mgr, &mut palettes);
+        assert_eq!(mgr.cycle_next().as_deref(), Some("fibonacci"));
+        cfg.general.shader_playlist = "both".into();
+        crate::validate_and_apply_playlists(&cfg, &mut mgr, &mut palettes);
+        assert_eq!(mgr.current_cycle_name(), Some("dots"));
+        assert_eq!(mgr.cycle_next().as_deref(), Some("fibonacci"));
+        assert_eq!(mgr.cycle_next().as_deref(), Some("dots"));
     }
 
     #[test]

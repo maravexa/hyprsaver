@@ -67,7 +67,7 @@ Shader work checklist: `hyprsaver bench <name>` before and after; visual parity 
 - **Camera-roll for view-rotation animations**: when raymarching a scene where the apparent motion is "rolling along an axis" (e.g. mobius, twisted ribbons), roll the *view orientation* and keep the camera position fixed. Moving the camera position to fake roll produces parallax artifacts that don't match the intended geometry. Lesson learned in the mobius v3→v4 rewrite.
 - **Feedback shaders opt in by sampling `u_prev_frame`**: `prepare_shader()` always injects the declaration; GLSL discards the unused sampler, so `get_uniform_location` is `None` for ordinary shaders and the renderer allocates nothing. Feedback passes render with `u_alpha = 1.0` and apply the fade in the present pass so the history never accumulates the fade. Buffers are cleared on shader load and on resize. No built-in feedback shader ships yet (reaction–diffusion is in the backlog).
 - **Palette fetches only inside the footprint**: for line/particle shaders, test the distance first and sample `palette()` only for pixels the primitive actually covers. Geometry went from 30–60 LUT reads per pixel to ~0 for empty space (−25 % frame time, pixel-identical).
-- **Phyllotaxis index vs radius**: in a Vogel spiral, spatially adjacent seeds differ by 34 or 55 in index, so anything keyed on the raw index (colour, pulse phase) scrambles into confetti. Key on √index (∝ radius) or on the seed's angle instead. Lesson learned in `fibonacci`.
+- **Phyllotaxis index vs radius**: in a Vogel spiral, spatially adjacent seeds differ by 34 or 55 in index, so anything keyed on the raw index (colour, pulse phase) scrambles into confetti. Key on √index (∝ radius) or on the seed's angle instead. See `dots`.
 
 ## Conventions
 - Rust 2021 edition, stable toolchain
@@ -84,7 +84,7 @@ Shader work checklist: `hyprsaver bench <name>` before and after; visual parity 
 - Built-in shaders: compiled into binary via `include_str!()`
 - Logs: stderr (journalctl if launched by hypridle)
 
-## Built-in Shaders (current: 37)
+## Built-in Shaders (current: 38)
 
 `mandelbrot` was removed in v0.4.4 (GPU architectural mismatch on deep zoom). Do NOT add it back. `network` was removed in the same cycle (plexus aesthetic is vertex-native, not fragment-native); `circuit` and `sonar` are its fragment-native replacements.
 
@@ -126,7 +126,8 @@ Shader work checklist: `hyprsaver bench <name>` before and after; visual parity 
 | stonks        | Continuous noise-based candlestick chart with decorative price-derived momentum; palette-sampled bull/bear colors |
 | fireflies     | Warm glowing wanderers drifting across a dark field, per-firefly palette colors |
 | attitude      | Artificial-horizon instrument with simulated flight motion |
-| fibonacci     | Phyllotaxis sunflower — golden-angle seed spiral (r = c·√n) growing outward, colour by 21-arm parastichy family, no solid spiral overlay; per-pixel index band |Δn| ≤ 2·r/c |
+| dots          | Growing sunflower field of golden-angle seeds |
+| fibonacci     | Quarter-circle spiral in a Fibonacci square tiling with a travelling crest |
 
 ## Playlist / Cycle System (v0.3.0)
 

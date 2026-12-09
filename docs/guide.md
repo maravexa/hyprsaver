@@ -61,7 +61,7 @@ The renderer owns GL drawing and resources. The Wayland backends own surfaces an
 - **Shadertoy-compatible** shader format -- paste Shadertoy code with minimal edits, it just works
 - **Hot-reload** shaders from `~/.config/hypr/hyprsaver/shaders/` -- edit, save, see the change instantly
 - **Cycle mode** for shaders and palettes -- rotate through all or a named playlist on a configurable interval
-- **Built-in shader collection** (37 shaders):
+- **Built-in shader collection** (38 shaders):
 
   | Name            | Description                                          |
   |-----------------|------------------------------------------------------|
@@ -100,7 +100,8 @@ The renderer owns GL drawing and resources. The Wayland backends own surfaces an
   | `stonks`        | Procedural candlestick chart with MACD oscillator — palette-sampled bull/bear colors |
   | `attitude`      | Artificial-horizon instrument with simulated flight motion |
   | `waterfall`     | Stylized 2D waterfall with retro quantize-and-dither post |
-  | `fibonacci`     | Phyllotaxis sunflower — golden-angle seed spiral growing outward, Fibonacci parastichy arms, golden log-spiral overlay |
+  | `dots`          | Growing sunflower field of golden-angle seeds |
+  | `fibonacci`     | A fluted ribbon follows quarter-circles in successive Fibonacci squares |
   | `hyperflower`   | Psychedelic kaleidoscopic flower with folded filigree and a fixed rainbow palette |
 - **Built-in palette collection**: rainbow, autumn, vaporwave, frost, ember, ocean, monochrome, sunset, aurora, midnight
 - Configurable FPS and dismiss triggers

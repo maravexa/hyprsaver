@@ -13,6 +13,7 @@
 | **circuit** | ![circuit](https://maravexa.github.io/hyprsaver/gallery/circuit.webp) |
 | **clouds** | ![clouds](https://maravexa.github.io/hyprsaver/gallery/clouds.webp) |
 | **donut** | ![donut](https://maravexa.github.io/hyprsaver/gallery/donut.webp) |
+| **dots** | ![dots](https://maravexa.github.io/hyprsaver/gallery/dots.webp) |
 | **fibonacci** | ![fibonacci](https://maravexa.github.io/hyprsaver/gallery/fibonacci.webp) |
 | **fireflies** | ![fireflies](https://maravexa.github.io/hyprsaver/gallery/fireflies.webp) |
 | **flames** | ![flames](https://maravexa.github.io/hyprsaver/gallery/flames.webp) |

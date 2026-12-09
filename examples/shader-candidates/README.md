@@ -1,7 +1,8 @@
 # Shader A/B sources
 
 The Matrix, Attitude, Circuit, Fibonacci, Stonks and Mobius candidates are now
-integrated into their built-in shaders. Their `*-candidate.frag` copies are kept
+integrated into their built-in shaders. The accepted Fibonacci dot field now ships
+as `dots`; the preserved A/B pair retains its historical filenames. Their `*-candidate.frag` copies are kept
 under separate names for repeatable A/B evaluation. The original built-in bytes
 are preserved in `../shader-baselines/`.
 

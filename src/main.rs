@@ -688,9 +688,10 @@ fn shader_descriptions() -> std::collections::HashMap<&'static str, &'static str
             "stonks",
             "Procedural candlestick chart with MACD oscillator",
         ),
+        ("dots", "Growing sunflower field of golden-angle seeds"),
         (
             "fibonacci",
-            "Phyllotaxis sunflower — golden-angle seed spiral with Fibonacci arms",
+            "Luminous quarter-circle ribbon in a tiling of Fibonacci squares",
         ),
         (
             "hyperflower",
